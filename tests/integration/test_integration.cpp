@@ -2527,6 +2527,18 @@ void test_statement_cache(orm& db) {
   CHECK(db.execute_update(noop_update, params{ std::int64_t{ 0 } }) == 0);
   CHECK(db.statement_cache_hits() == hits + 1);
 
+  // A rowless statement and a row-returning one alternate on cached handles:
+  // each checkout resets, and every round has to read the same rows back.
+  for (int round = 0; round < 3; ++round) {
+    CHECK(db.execute_update(noop_update, params{ std::int64_t{ 0 } }) == 0);
+    result_set rs = db.execute(select_sql);
+    std::vector<std::string> names;
+    while (rs.next()) {
+      names.push_back(rs.current().get<std::string>(label("name")));
+    }
+    CHECK(names.size() == 3);
+  }
+
   // Entity queries participate too. Clear the cache first so the first
   // call below is a guaranteed miss.
   db.clear_statement_cache();

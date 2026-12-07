@@ -83,6 +83,12 @@ struct raw_statement {
   }
 
   void execute() {
+    // A SELECT leaves its cursor open once the fetches run out, and the spec
+    // has SQLExecute close one itself -- psqlODBC instead answers HY010, so
+    // every timed re-run after the first would be a failure, not a run.
+    // SQL_CLOSE leaves the parameter bindings alone, which is what the
+    // re-bound batches below rely on.
+    SQLFreeStmt(stmt, SQL_CLOSE);
     odbc_check(SQLExecute(stmt), SQL_HANDLE_STMT, stmt, "execute");
   }
 

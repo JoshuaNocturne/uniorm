@@ -634,6 +634,11 @@ void test_pool_holds_its_size_under_threads() {
             int seen = widest.load();
             while (now > seen && !widest.compare_exchange_weak(seen, now)) {
             }
+            // The lease is held for a beat. An unoptimized round overlaps on
+            // its own; an -O2 round returns the connection before the next
+            // thread wakes, and then the run held nothing concurrently and the
+            // widest below says so as a failure of the test, not of the pool.
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
             live.fetch_sub(1);
           } catch (uniorm::pool_timeout const&) {
             timeouts.fetch_add(1);

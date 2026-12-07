@@ -197,10 +197,6 @@ bool open_leg(std::string const& scheme, leg_face& face, std::size_t& rows) {
   } else if (scheme == "oracle") {
     face.connect_string =
       "oracle://" + face.user + "/" + face.password + "@" + face.target;
-    // This server has no BIGINT and its DECIMAL stops at 38 digits, so the
-    // two columns are spelled in its own words.
-    face.id_type = "NUMBER(19)";
-    face.score_type = "NUMBER(10)";
   } else if (scheme == "postgresql") {
     face.connect_string =
       "postgresql://" + face.user + ":" + face.password + "@" + face.target;
@@ -214,6 +210,15 @@ bool open_leg(std::string const& scheme, leg_face& face, std::size_t& rows) {
     std::printf("connected over '%s': dbms = %s\n", scheme.c_str(),
       probe.dbms_name().c_str());
     face.server_dialect = dialect::detect(probe.dbms_name());
+    // Oracle has no BIGINT and its DECIMAL stops at 38 digits, so its two
+    // columns are spelled in the server's own words. That is the server's
+    // shortcoming and not the plugin's: the same Oracle answers over its ODBC
+    // driver, where a scheme-keyed spelling handed it a CREATE TABLE it rejects
+    // with ORA-00902.
+    if (face.server_dialect.batch_write == dialect::batch_family::oracle) {
+      face.id_type = "NUMBER(19)";
+      face.score_type = "NUMBER(10)";
+    }
   } catch (std::exception const& error) {
     std::printf(
       "skip: cannot connect to '%s': %s\n", face.target.c_str(), error.what());

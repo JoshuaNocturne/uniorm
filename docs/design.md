@@ -299,7 +299,8 @@ class connection {                     // SQLHDBC，move-only
     explicit connection(std::shared_ptr<environment> env);  // 持有副本
     void open(std::string_view connection_string);      // SQLDriverConnect
     void close();
-    bool is_open() const noexcept;
+    bool is_open() const noexcept;     // 缓存的存活答案，见 §4.10
+    void mark_suspect() const noexcept;  // statement 调用失败时打上
     void set_autocommit(bool enabled);                  // 事务支持
     void commit();
     void rollback();
@@ -1549,9 +1550,13 @@ password 与字符串路线一样不入 key（同一个地方、同一个用户�
 
 `acquire()` 从空闲列表取连接时也问一句 `is_open()`：超时（`max_idle_time`）
 或已死的条目不交出去，而是在锁外销毁、归还名额（`created--`）后继续下一轮，
-必要时懒创建一条新的。`is_open()` 是 backend 自己的本地存活答案，不做往返：
-ODBC 读 `SQL_ATTR_CONNECTION_DEAD`（驱动一旦在某次调用上失败就知道连接死了；
-不支持该属性的驱动退回 open 标志，不谎报死亡），libpq 读 `PQstatus`。OCI 没有
+必要时懒创建一条新的。`is_open()` 答的是 backend 自己的存活判断，但这个答案是
+**缓存过的**：一次确认管一个窗口（25 ms），窗口内没有调用失败过就直接答"活"，
+否则再去问驱动——ODBC 读 `SQL_ATTR_CONNECTION_DEAD`，libpq 读 `PQstatus`。要缓存
+是因为有的驱动被问这一句时答的是**一次真往返**：MariaDB Connector/ODBC 对
+`SQL_ATTR_CONNECTION_DEAD` 发一条 COM_PING 等回音（实测 131 μs），而 ORM 的每个
+入口都要查一次存活。改出错的连接下一次检查就去问驱动；静默死在空闲里的由窗口到期
+与心跳各自兜住。不支持该属性的驱动退回 open 标志，不谎报死亡。OCI 没有
 廉价的本地探针，`is_open()` 只看 open 标志——这是它的局限，静默死亡由心跳那次
 `heartbeat_sql`（默认 `SELECT 1`）那次往返兜底，心跳跑的不是 `OCIPing`。所以本地
 检查抓的是驱动已经察觉的死亡，两次心跳之间服务端

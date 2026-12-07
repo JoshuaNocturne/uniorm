@@ -532,12 +532,16 @@ Every pool shares **one** background scheduler thread, started for a pool whose
 `heartbeat_interval` is nonzero: it heartbeats idle connections, drops any whose
 heartbeat fails, and releases those idle beyond `max_idle_time` — which
 `acquire()` also enforces on what it hands out. `acquire()` additionally asks
-the backend's own `is_open()` and retires a connection that died while idle: a
-local check, not a round trip (ODBC's connection-dead attribute, libpq's
-`PQstatus`; OCI has only its open flag, so silent death there is left to the
-heartbeat). A connection coming back is reset first; if that fails the pool
-retires it rather than handing out a dirty handle. The pool must outlive every
-connection still checked out from it.
+the backend's own `is_open()` and retires a connection that died while idle.
+That answer is cached: one confirmation covers a 25 ms window, and the driver
+is asked again — ODBC's connection-dead attribute, libpq's `PQstatus` — only
+once the window has run out or once a call on the handle has failed. Caching
+matters because being asked is itself a round trip for some drivers: MariaDB's
+Connector/ODBC answers it with a COM_PING, which cost 131 µs on every call an
+ORM entry point makes. OCI has no cheap probe at all, so silent death there is
+left to the heartbeat. A connection coming back is reset first; if that fails
+the pool retires it rather than handing out a dirty handle. The pool must
+outlive every connection still checked out from it.
 
 `orm("DSN=…")` needs no pool of yours: it leases from a process-wide registry
 keyed on DSN and UID -- on the whole string when no DSN token can be read out

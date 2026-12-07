@@ -29,11 +29,37 @@ void statement::prepare(std::string_view sql) {
     reinterpret_cast<SQLCHAR*>(const_cast<char*>(sql.data())),
     static_cast<SQLINTEGER>(sql.size()));
   raise(rc, "prepare statement");
+  shape_known_ = false;
+  cursor_open_ = false;
+}
+
+void statement::classify_result_shape() {
+  SQLSMALLINT columns = 0;
+  SQLRETURN rc = SQLNumResultCols(native(), &columns);
+  if (!SQL_SUCCEEDED(rc)) {
+    // The answer is not needed to keep the handle usable, but a connection
+    // the driver has lost is worth telling the connection about.
+    for (auto const& record : collect_diagnostics(SQL_HANDLE_STMT, native())) {
+      if (record.state.rfind("08", 0) == 0) {
+        conn_->mark_suspect();
+      }
+    }
+  }
+  // A driver that will not answer is taken for one that opens a cursor, so
+  // reset() still closes it. Asked once per prepared statement: the same
+  // question after every execute costs ~0.26 ms on psqlODBC, and a shape that
+  // changes between executions of one text is left to column_count().
+  returns_rows_ = !SQL_SUCCEEDED(rc) || columns > 0;
+  shape_known_ = true;
 }
 
 void statement::execute() {
   SQLRETURN rc = SQLExecute(native());
   raise(rc, "execute statement", /*tolerate_no_data=*/true);
+  if (!shape_known_) {
+    classify_result_shape();
+  }
+  cursor_open_ = returns_rows_;
 }
 
 bool statement::fetch() {
@@ -43,6 +69,7 @@ bool statement::fetch() {
     return false;
   }
   raise(rc, "fetch row");
+  cursor_open_ = true;
   return rows_fetched_ > 0;
 }
 
@@ -71,6 +98,11 @@ std::size_t statement::column_count() const {
   SQLSMALLINT count = 0;
   SQLRETURN rc = SQLNumResultCols(native(), &count);
   raise(rc, "query result column count");
+  if (count > 0) {
+    // Rows are pending on a handle that can describe columns, whatever the
+    // shape its first execute was classified with.
+    cursor_open_ = true;
+  }
   return static_cast<std::size_t>(count);
 }
 
@@ -92,18 +124,20 @@ void statement::bind_column(SQLUSMALLINT index, SQLSMALLINT c_type,
 void statement::close_cursor() {
   SQLRETURN rc = SQLCloseCursor(native());
   raise(rc, "close cursor");
+  cursor_open_ = false;
 }
 
 void statement::reset() {
-  // SQL_CLOSE (unlike SQLCloseCursor) is a no-op when no cursor is open,
-  // which makes reset() safe on statements reused from the cache.
-  // SQL_CLOSE leaves bindings in place though, and a batch bind handed the
-  // driver arrays the backend owns: reset releases those buffers, so the
-  // bindings would name recycled heap until the next bind replaces every
-  // one of them. Dropping the bindings outright closes that window.
-  SQLRETURN rc = SQLFreeStmt(native(), SQL_CLOSE);
-  raise(rc, "close statement cursor");
-  rc = SQLFreeStmt(native(), SQL_RESET_PARAMS);
+  // SQL_CLOSE costs a round trip on MariaDB's driver even when nothing is
+  // open, so it goes out only for a handle that may have left rows pending.
+  if (cursor_open_) {
+    raise(SQLFreeStmt(native(), SQL_CLOSE), "close statement cursor");
+    cursor_open_ = false;
+  }
+  // Bindings go unconditionally: a batch bind handed the driver arrays the
+  // backend owns, and this call returns those buffers, so the bindings would
+  // name recycled heap until the next bind replaces every one of them.
+  SQLRETURN rc = SQLFreeStmt(native(), SQL_RESET_PARAMS);
   raise(rc, "reset parameter bindings");
   rc = SQLFreeStmt(native(), SQL_UNBIND);
   raise(rc, "unbind result columns");

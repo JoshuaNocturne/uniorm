@@ -62,11 +62,20 @@ private:
   void raise(SQLRETURN rc, std::string const& context,
     bool tolerate_no_data = false) const;
 
+  // Asks the driver once per prepared statement whether executing it produces
+  // a result set, so reset() knows whether a cursor can be left open.
+  void classify_result_shape();
+
   detail::stmt_handle handle_;
   connection* conn_;
   SQLULEN row_array_size_ = 100;
   SQLULEN rows_fetched_ = 0;
   SQLULEN paramset_size_ = 1;
+  // Written from const reads: describing columns is itself the proof that
+  // rows are pending, so column_count() records it.
+  mutable bool cursor_open_ = false;
+  bool shape_known_ = false;
+  bool returns_rows_ = false;
 };
 
 }  // namespace uniorm::odbc

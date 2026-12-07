@@ -326,12 +326,13 @@ class statement {                      // SQLHSTMT，move-only
     void bind_column(SQLUSMALLINT index, SQLSMALLINT c_type, SQLPOINTER value,
                      SQLLEN buffer_length, SQLLEN* indicator);
     void close_cursor();
-    // 复用前的复位：SQLFreeStmt(SQL_CLOSE) 关游标（无游标时是 no-op，故缓存复用
-    // 安全），随后 SQL_RESET_PARAMS 与 SQL_UNBIND 清掉驱动侧的绑定——批量那条把
-    // backend 持有的数组交给过驱动，SQL_CLOSE 留着这些指针，而缓冲已交还，句柄在
-    // 下一次绑定覆盖它们之前的任何使用都会读到回收过的堆。row array size 落回 1
-    // 行底线（不是连接的默认块大小）：一次能落几行由绑定方说了算，核心每次绑定
-    // 再按 orm::row_array_size() 重设；paramset size 同样落回 1。
+    // 复用前的复位：SQL_RESET_PARAMS 与 SQL_UNBIND 无条件发——批量那条把 backend 持有的
+    // 数组交给过驱动，缓冲已交还，绑定不能比缓冲活得久。SQLFreeStmt(SQL_CLOSE) 只在句柄
+    // 可能留有游标时发（无游标时发它也要占一次往返）：结果形状按预编译语句问一次
+    // SQLNumResultCols（答不出按"会"算），fetch() 与 column_count() 再把游标记成开着；
+    // 同一文本某次才返回结果集、且既不 fetch 也不看列的语句（存储过程）不在此列。
+    // row array size 落回 1 行底线（不是连接的默认块大小）：一次能落几行由绑定方说了算，
+    // 核心每次绑定再按 orm::row_array_size() 重设；paramset size 同样落回 1。
     void reset();
     SQLHSTMT native() const noexcept;
 };
@@ -692,7 +693,7 @@ class connection {
 （`query<T>`）全部走 checkout/check-in 模型，公开出口即
 `connection::acquire_statement()` / `release_statement()`：
 
-- 缓存**只存空闲句柄**：取出时 `statement::reset()`（`SQL_CLOSE` 关游标 +
+- 缓存**只存空闲句柄**：取出时 `statement::reset()`（句柄可能留有游标才发 `SQL_CLOSE` +
   `SQL_RESET_PARAMS` / `SQL_UNBIND` 丢掉驱动侧仍指向已交还缓冲的绑定 +
   row array / paramset size 回落 1）后复用，归还时不复位——复位推迟到下一次 acquire；
   使用中的句柄不在缓存内，同一 SQL 并发执行互不干扰（各自新建）
@@ -1992,10 +1993,10 @@ array_single_send=true, array_insert / array_update / array_delete=按兼容表}
 事务的 autocommit 开关逻辑留在核心（`transaction` 不变），backend 只暴露
 原语。`reset()` 的契约是缓存复用：某条 SQL 文本再次从缓存交出时、重新绑定之前调用，
 要求只到"关掉游标 + 丢掉该语句自己的簿记"为止——槽位集合由 SQL 文本决定，重新绑定
-逐槽位替换旧绑定，所以 ODBC 实现只做 `SQLFreeStmt(SQL_CLOSE)` 并把块/批大小复位
-（见 §4.1）即是合规的。接口里原先另有一个 `reset_parameters()`（显式
-`SQL_RESET_PARAMS`），核心从不调用它，已删除；一个在重新绑定时不会替换旧绑定的
-backend，要在自己的 `reset()` 重写里清干净。
+逐槽位替换旧绑定。游标那一步由 backend 自己判断要不要走：ODBC 只在句柄可能留有游标时发
+`SQLFreeStmt(SQL_CLOSE)`，并把绑定与块/批大小复位（见 §4.1）；一个在重新绑定时不会替换
+旧绑定的 backend，要在自己的 `reset()` 重写里清干净。接口里原先另有一个
+`reset_parameters()`（显式 `SQL_RESET_PARAMS`），核心从不调用它，已删除。
 
 **backend 选择：连接串 scheme + 运行时注册表**（`backend/registry.hpp`）：
 

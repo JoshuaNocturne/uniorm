@@ -29,9 +29,10 @@ backend 有三家：默认构建的 ODBC，由构建开关控制的 Oracle OCI �
   `SQLBindParameter`），杜绝拼接注入
 - **透明的语句缓存**：按 SQL 文本的 LRU 缓存，重复执行免 prepare（观测：
   `statement_cache_hits()`/`misses()`/`statement_cache_size()`，
-  `clear_statement_cache()` 清空）。流式 `result_set` 可以活过产出它的
-  `connection`：check-in 闭包握着 backend 连接直到句柄释放，句柄永远对着活着的
-  parent 销毁（服务端资源要等 `result_set` 用完才断开）
+  `clear_statement_cache()` 清空）。句柄取出时先复位再复用，ODBC 那家只在句柄可能
+  留有游标时才关游标，单行写入因此每次调用不多一趟往返。流式 `result_set` 可以活过
+  产出它的 `connection`：check-in 闭包握着 backend 连接直到句柄释放，句柄永远对着
+  活着的 parent 销毁（服务端资源要等 `result_set` 用完才断开）
 - **三种使用层次**：裸 SQL（`execute` / `execute_update` + `params`）、聚合投影
   （`db.query<Row>(sql)`，零注册）、实体映射（`db.query<T>()`）
 - **实体直接绑定**：`query<T>::all()/one()` 将结果列直接绑到实体字段

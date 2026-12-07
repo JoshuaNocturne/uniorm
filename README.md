@@ -37,7 +37,10 @@ The full API reference is [docs/design.md](docs/design.md).
   interpolation
 - **Statement cache** — LRU keyed by SQL text; `statement_cache_hits()`,
   `statement_cache_misses()`, `statement_cache_size()`,
-  `clear_statement_cache()`. A streaming `result_set` may outlive the
+  `clear_statement_cache()`. A checked-out handle is reset before reuse, and
+  ODBC closes a cursor only on a handle that can have left one open, so a
+  single-row write pays no extra round trip per call. A streaming
+  `result_set` may outlive the
   `connection` that produced it: its check-in closure keeps the backend
   connection alive until the statement is freed, so the handle always releases
   against a live parent (server resources stay until the `result_set` is done)

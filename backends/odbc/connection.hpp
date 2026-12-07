@@ -2,6 +2,7 @@
 
 // Private header: ODBC connection handle wrapper. Not installed.
 
+#include <chrono>
 #include <memory>
 #include <string_view>
 
@@ -29,16 +30,32 @@ public:
     if (!open_) {
       return false;
     }
-    // The driver's own dead flag, read locally with no round trip: it knows a
-    // connection died once a call on it has failed. A driver without this
-    // attribute falls back to the open flag rather than reporting false death.
+    auto const now = clock_type::now();
+    // The last confirmation covers a handle that has done nothing but succeed
+    // for less than a window: anything else asks the driver, which for some
+    // drivers answers with a round trip.
+    if (!suspect_ && now - confirmed_ < confirm_window) {
+      return true;
+    }
     SQLUINTEGER dead = SQL_CD_FALSE;
     SQLRETURN rc = SQLGetConnectAttr(
       native(), SQL_ATTR_CONNECTION_DEAD, &dead, sizeof(dead), nullptr);
+    // A driver without this attribute leaves the open flag as the only answer.
     if (!SQL_SUCCEEDED(rc)) {
       return open_;
     }
-    return dead == SQL_CD_FALSE;
+    if (dead == SQL_CD_FALSE) {
+      suspect_ = false;
+      confirmed_ = now;
+      return true;
+    }
+    return false;
+  }
+
+  // A failed call is the one thing that makes the cached answer stale before
+  // its window runs out, so every path that raises a driver error says so here.
+  void mark_suspect() const noexcept {
+    suspect_ = true;
   }
 
   void set_autocommit(bool enabled);
@@ -50,9 +67,18 @@ public:
   }
 
 private:
+  using clock_type = std::chrono::steady_clock;
+  // Long against a hot loop, which may ask twice per call, and short against
+  // the idle timeouts a server is run with, which is what this has to notice.
+  static constexpr auto confirm_window = std::chrono::milliseconds(25);
+
+  void raise(SQLRETURN rc, std::string const& context);
+
   std::shared_ptr<environment> env_;
   detail::dbc_handle handle_;
   bool open_ = false;
+  mutable bool suspect_ = false;
+  mutable clock_type::time_point confirmed_ = clock_type::now();
 };
 
 }  // namespace uniorm::odbc

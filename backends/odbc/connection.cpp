@@ -37,7 +37,9 @@ connection::~connection() {
 
 connection::connection(connection&& other) noexcept
   : env_(std::move(other.env_)), handle_(std::move(other.handle_)),
-    open_(std::exchange(other.open_, false)) {}
+    open_(std::exchange(other.open_, false)),
+    suspect_(std::exchange(other.suspect_, false)),
+    confirmed_(other.confirmed_) {}
 
 connection& connection::operator=(connection&& other) noexcept {
   if (this != &other) {
@@ -54,8 +56,17 @@ connection& connection::operator=(connection&& other) noexcept {
     handle_ = std::move(other.handle_);
     env_ = std::move(other.env_);
     open_ = std::exchange(other.open_, false);
+    suspect_ = std::exchange(other.suspect_, false);
+    confirmed_ = other.confirmed_;
   }
   return *this;
+}
+
+void connection::raise(SQLRETURN rc, std::string const& context) {
+  if (!SQL_SUCCEEDED(rc)) {
+    mark_suspect();
+  }
+  throw_if_error(rc, SQL_HANDLE_DBC, native(), context);
 }
 
 void connection::open(std::string_view connection_string) {
@@ -71,6 +82,8 @@ void connection::open(std::string_view connection_string) {
       SQL_DRIVER_NOPROMPT);
   throw_if_error(rc, SQL_HANDLE_DBC, native(), "open connection");
   open_ = true;
+  suspect_ = false;
+  confirmed_ = clock_type::now();
 }
 
 void connection::close() {
@@ -78,7 +91,7 @@ void connection::close() {
     return;
   }
   SQLRETURN rc = SQLDisconnect(native());
-  throw_if_error(rc, SQL_HANDLE_DBC, native(), "close connection");
+  raise(rc, "close connection");
   open_ = false;
 }
 
@@ -86,17 +99,17 @@ void connection::set_autocommit(bool enabled) {
   SQLRETURN rc = SQLSetConnectAttr(native(), SQL_ATTR_AUTOCOMMIT,
     attr_value(enabled ? SQL_AUTOCOMMIT_ON : SQL_AUTOCOMMIT_OFF),
     SQL_IS_UINTEGER);
-  throw_if_error(rc, SQL_HANDLE_DBC, native(), "set autocommit");
+  raise(rc, "set autocommit");
 }
 
 void connection::commit() {
   SQLRETURN rc = SQLEndTran(SQL_HANDLE_DBC, native(), SQL_COMMIT);
-  throw_if_error(rc, SQL_HANDLE_DBC, native(), "commit transaction");
+  raise(rc, "commit transaction");
 }
 
 void connection::rollback() {
   SQLRETURN rc = SQLEndTran(SQL_HANDLE_DBC, native(), SQL_ROLLBACK);
-  throw_if_error(rc, SQL_HANDLE_DBC, native(), "rollback transaction");
+  raise(rc, "rollback transaction");
 }
 
 }  // namespace uniorm::odbc

@@ -57,7 +57,13 @@ public:
   }
 
 private:
+  // Raises what the driver reported, after telling the connection that a call
+  // on it just failed.
+  void raise(SQLRETURN rc, std::string const& context,
+    bool tolerate_no_data = false) const;
+
   detail::stmt_handle handle_;
+  connection* conn_;
   SQLULEN row_array_size_ = 100;
   SQLULEN rows_fetched_ = 0;
   SQLULEN paramset_size_ = 1;

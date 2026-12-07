@@ -133,9 +133,9 @@ public:
   // The Entity type is needed only here; src/orm.cpp sees a byte stride.
   template <class Entity>
   std::size_t insert(std::vector<Entity> const& rows) {
-    ensure_connected();
-    return insert_impl(native_connection(), meta<Entity>(), rows.data(),
-      sizeof(Entity), rows.size(), paramset_size_);
+    connection& conn = native_connection();
+    return insert_impl(conn, meta<Entity>(), rows.data(), sizeof(Entity),
+      rows.size(), paramset_size_);
   }
 
   // ========================================================================
@@ -184,9 +184,8 @@ public:
   template <class Entity>
     requires(!std::is_convertible_v<Entity const&, std::string_view>)
   std::size_t update(Entity const& entity) {
-    ensure_connected();
-    return update_single_impl(
-      native_connection(), meta<Entity>(), &entity, std::nullopt);
+    connection& conn = native_connection();
+    return update_single_impl(conn, meta<Entity>(), &entity, std::nullopt);
   }
 
   // Single entity update with explicit where fields
@@ -194,28 +193,27 @@ public:
     requires(!std::is_convertible_v<Entity const&, std::string_view>)
   std::size_t update(
     Entity const& entity, std::vector<std::string> const& where_fields) {
-    ensure_connected();
-    return update_single_impl(
-      native_connection(), meta<Entity>(), &entity, where_fields);
+    connection& conn = native_connection();
+    return update_single_impl(conn, meta<Entity>(), &entity, where_fields);
   }
 
   // Batch entity update (uses primary key)
   template <class Entity>
   std::size_t update(std::vector<Entity> const& entities) {
-    ensure_connected();
-    return update_batch_impl(native_connection(), meta<Entity>(),
-      entities.data(), sizeof(Entity), entities.size(), std::nullopt,
-      paramset_size_, batch_policy_);
+    connection& conn = native_connection();
+    return update_batch_impl(conn, meta<Entity>(), entities.data(),
+      sizeof(Entity), entities.size(), std::nullopt, paramset_size_,
+      batch_policy_);
   }
 
   // Batch entity update with explicit where fields
   template <class Entity>
   std::size_t update(std::vector<Entity> const& entities,
     std::vector<std::string> const& where_fields) {
-    ensure_connected();
-    return update_batch_impl(native_connection(), meta<Entity>(),
-      entities.data(), sizeof(Entity), entities.size(), where_fields,
-      paramset_size_, batch_policy_);
+    connection& conn = native_connection();
+    return update_batch_impl(conn, meta<Entity>(), entities.data(),
+      sizeof(Entity), entities.size(), where_fields, paramset_size_,
+      batch_policy_);
   }
 
   // ========================================================================
@@ -233,9 +231,8 @@ public:
   template <class Entity>
     requires(!std::is_convertible_v<Entity const&, std::string_view>)
   std::size_t remove(Entity const& entity) {
-    ensure_connected();
-    return delete_single_impl(
-      native_connection(), meta<Entity>(), &entity, std::nullopt);
+    connection& conn = native_connection();
+    return delete_single_impl(conn, meta<Entity>(), &entity, std::nullopt);
   }
 
   // Single entity remove with explicit where fields
@@ -243,28 +240,27 @@ public:
     requires(!std::is_convertible_v<Entity const&, std::string_view>)
   std::size_t remove(
     Entity const& entity, std::vector<std::string> const& where_fields) {
-    ensure_connected();
-    return delete_single_impl(
-      native_connection(), meta<Entity>(), &entity, where_fields);
+    connection& conn = native_connection();
+    return delete_single_impl(conn, meta<Entity>(), &entity, where_fields);
   }
 
   // Batch entity remove (uses primary key)
   template <class Entity>
   std::size_t remove(std::vector<Entity> const& entities) {
-    ensure_connected();
-    return delete_batch_impl(native_connection(), meta<Entity>(),
-      entities.data(), sizeof(Entity), entities.size(), std::nullopt,
-      paramset_size_, batch_policy_);
+    connection& conn = native_connection();
+    return delete_batch_impl(conn, meta<Entity>(), entities.data(),
+      sizeof(Entity), entities.size(), std::nullopt, paramset_size_,
+      batch_policy_);
   }
 
   // Batch entity remove with explicit where fields
   template <class Entity>
   std::size_t remove(std::vector<Entity> const& entities,
     std::vector<std::string> const& where_fields) {
-    ensure_connected();
-    return delete_batch_impl(native_connection(), meta<Entity>(),
-      entities.data(), sizeof(Entity), entities.size(), where_fields,
-      paramset_size_, batch_policy_);
+    connection& conn = native_connection();
+    return delete_batch_impl(conn, meta<Entity>(), entities.data(),
+      sizeof(Entity), entities.size(), where_fields, paramset_size_,
+      batch_policy_);
   }
 
   // ========================================================================

@@ -131,6 +131,129 @@ void test_release_retires_an_unusable_connection() {
   fail_next_rollback = false;
 }
 
+// A transaction begun on a lease keeps that lease checked out, so commit and
+// rollback cannot run against a connection the pool has lent to someone else.
+void test_transaction_keeps_its_lease_checked_out() {
+  uniorm::connection_pool pool(pool_options_for());
+  int const opened_before = fake_created;
+  {
+    uniorm::transaction txn = [&] {
+      uniorm::pooled_connection lease = pool.acquire();
+      return lease->begin();
+    }();
+    CHECK(txn.active());
+    CHECK(fake_created == opened_before + 1);
+    CHECK(pool.idle_count() == 0);
+    txn.commit();
+    CHECK(current->commit_calls == 1);
+    CHECK(current->rollback_calls == 0);
+    CHECK(pool.idle_count() == 1);
+    // The finished handle no longer owns the lease: the slot is borrowable
+    // while the handle is still alive.
+    uniorm::pooled_connection reused = pool.acquire();
+    CHECK(reused.is_open());
+  }
+  CHECK(pool.idle_count() == 1);
+}
+
+// The shape the keepalive exists for: the orm layer that began the
+// transaction dies first, and commit still lands on the connection the orm
+// borrowed before returning it to the pool.
+void test_transaction_outlives_the_orm() {
+  uniorm::connection_pool pool(pool_options_for());
+  int const opened_before = fake_created;
+  uniorm::transaction txn = [&] {
+    uniorm::orm db(pool);
+    return db.begin();
+  }();
+  CHECK(txn.active());
+  CHECK(pool.idle_count() == 0);  // the orm is gone; the connection is not
+  txn.commit();
+  CHECK(current->commit_calls == 1);
+  CHECK(current->rollback_calls == 0);
+  CHECK(pool.idle_count() == 1);
+  CHECK(fake_created == opened_before + 1);  // committed on the borrowed one
+}
+
+// Same shape without a commit: the transaction's death rolls back first and
+// only then hands the connection back.
+void test_transaction_death_returns_the_connection() {
+  uniorm::connection_pool pool(pool_options_for());
+  {
+    uniorm::transaction txn = [&] {
+      uniorm::orm db(pool);
+      return db.begin();
+    }();
+    CHECK(pool.idle_count() == 0);
+  }
+  CHECK(current->rollback_calls == 1);
+  CHECK(current->commit_calls == 0);
+  CHECK(pool.idle_count() == 1);
+}
+
+// Moving the connection out leaves the lease holding a null shell. Handing it
+// back must retire that shell instead of asking a moved-from handle to roll
+// back.
+void test_release_retires_a_connection_moved_out_of_the_lease() {
+  uniorm::connection_pool pool(pool_options_for());
+  int opened = 0;
+  {
+    uniorm::pooled_connection lease = pool.acquire();
+    opened = fake_created;
+    lease->set_autocommit(false);
+    uniorm::connection stolen = std::move(lease.get());
+    CHECK(stolen.is_open());
+    CHECK(!lease.is_open());
+    CHECK(!lease);
+    CHECK_THROWS(lease.get(), uniorm::uniorm_error);
+    CHECK_THROWS(lease.operator->(), uniorm::uniorm_error);
+  }
+  CHECK(pool.idle_count() == 0);
+
+  uniorm::pooled_connection fresh = pool.acquire();
+  CHECK(bool(fresh));
+  CHECK(fresh.is_open());
+  CHECK(fake_created == opened + 1);  // retired the shell, opened a fresh one
+}
+
+// A lease is the public entry to the raw connection, not only a slot
+// reservation: both accessors name the connection the pool handed out.
+void test_public_lease_access() {
+  uniorm::connection_pool pool(pool_options_for());
+  uniorm::pooled_connection lease = pool.acquire();
+  CHECK(lease.get().is_open());
+  CHECK(lease->is_open());
+  CHECK(lease.operator->() == &lease.get());
+
+  uniorm::pooled_connection const& fixed = lease;
+  CHECK(fixed.get().is_open());
+  CHECK(fixed->is_open());
+  CHECK(fixed.operator->() == &fixed.get());
+
+  uniorm::pooled_connection moved = std::move(lease);
+  CHECK_THROWS(lease.get(), uniorm::uniorm_error);
+  CHECK_THROWS(lease.operator->(), uniorm::uniorm_error);
+  CHECK_THROWS(fixed.get(), uniorm::uniorm_error);
+  CHECK_THROWS(fixed->is_open(), uniorm::uniorm_error);
+  CHECK(moved.get().is_open());
+}
+
+// A returned lease must not pass its identifier policy to the next borrower.
+void test_identifier_policy_does_not_follow_the_lease() {
+  uniorm::connection_pool pool(pool_options_for());
+  {
+    uniorm::pooled_connection lease = pool.acquire();
+    lease->identifier_case(uniorm::dialect::identifier_case::upper);
+    CHECK(lease->identifier_case() == uniorm::dialect::identifier_case::upper);
+    CHECK(lease->sql_dialect().identifiers ==
+          uniorm::dialect::identifier_case::upper);
+  }
+  uniorm::pooled_connection next = pool.acquire();
+  CHECK(!next->identifier_case());
+  CHECK(
+    next->sql_dialect().identifiers == uniorm::dialect::identifier_case::keep);
+}
+
 // A connection the server killed while it sat idle must not be handed to the
 // next borrower: acquire asks the backend's own liveness answer and retires a
 // dead one, opening a fresh connection in its place.
@@ -683,7 +806,13 @@ void test_pool() {
   register_fake_backend();
   test_release_drops_the_previous_lease();
   test_release_retires_an_unusable_connection();
+  test_transaction_keeps_its_lease_checked_out();
+  test_transaction_outlives_the_orm();
+  test_transaction_death_returns_the_connection();
+  test_release_retires_a_connection_moved_out_of_the_lease();
   test_acquire_retires_a_connection_that_died_idle();
+  test_public_lease_access();
+  test_identifier_policy_does_not_follow_the_lease();
   test_schema_reports_a_backend_without_introspection();
   test_registry_leases_by_spec();
   test_spec_pool_does_not_share_a_string_pool();

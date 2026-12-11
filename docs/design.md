@@ -652,6 +652,9 @@ class connection {
     void identifier_case(std::optional<dialect::identifier_case> policy);
     dialect const& sql_dialect();     // banner 探测与上面的策略合成的那一份
 
+    // 池归还前：回滚、恢复 autocommit、清标识符声明（见 §4.9）
+    void reset();
+
     schema_meta& schema() const;               // 表自省，见 5.2
 
     // 逃生舱：调用方点名期望的原生句柄类型（ODBC 下 T = void 的 SQLHDBC）
@@ -1411,7 +1414,7 @@ public:
     bool active() const noexcept;
 };
 
-transaction connection::begin();       // 等价于 transaction(conn)
+transaction connection::begin();       // 从连接开事务；连接在池租约里时一并锁住租约
 transaction orm::begin();              // ensure_connected() 后转发到内部连接
 bool connection::autocommit() const noexcept;   // set_autocommit 最后一次设进去的模式
 ```
@@ -1437,12 +1440,22 @@ begin/commit**，整批并入外层，由外层决定提交还是回滚；否则
 方向上是对的。
 
 v1 不支持嵌套事务/savepoint。`transaction` 只在自身析构时回滚未提交的工作。
-归还的连接由 `connection_pool::release` 清理：`autocommit()` 为假（停在手动提交模式）
-就先 `rollback()` 再 `set_autocommit(true)`——挂起的那笔工作属于一场已经结束、没有人再
-驱动的租约，直接传给下一个借用者会变成它的，而先 `set_autocommit(true)` 又会把它
-**提交**掉（驱动的语义），所以顺序不能反。复位失败（连接已死，`rollback()` 抛）的
-连接被淘汰而不是留在池里，同时扣回名额，池的总数不会因此虚高。两个调用都是网络
-往返，故都在池锁之外做。
+从池租约上开出的事务在活动期间握着该租约的一份共享引用：租约先离开作用域，连接
+也不会先归还，`commit()` / `rollback()` 仍落在原连接上；事务一旦提交或回滚就放下
+这份引用，此时若租约句柄也已不在，连接立即回池，不必等事务句柄析构。普通连接的
+`transaction` 没有这份引用，连接寿命仍由调用方负责。
+归还的连接由池的共享状态（`pool_detail::shared_state`）的 `release()` 调用
+`connection::reset()` 清理：
+`autocommit()` 为假（停在手动提交模式）就先 `rollback()` 再 `set_autocommit(true)`——
+挂起的那笔工作属于一场已经结束、没有人再驱动的租约，直接传给下一个借用者会变成它
+的，而先 `set_autocommit(true)` 又会把它**提交**掉（驱动的语义），所以顺序不能反。
+复位失败（连接已死，`rollback()` 抛）的连接被淘汰而不是留在池里，同时扣回名额，池的
+总数不会因此虚高。两个调用都是网络往返，故都在池锁之外做。标识符策略也在同一处清回
+未声明：`identifier_case()` 是连接级状态，租约里的声明不该跟到下一个借用者。复位方法
+只碰租约私有的状态，语句缓存、探测出的方言与列类型缓存都留着；失败时抛出，由池淘汰
+连接。空壳（连接被移走，backend 跟着移走的那一半去了）上是无操作：没有租约状态可清，
+也不抛。池这一侧走不到那条分支——`release` 先问 `is_open()`，空壳报的是关；这条是给
+public 的 `reset()` 的，`std::move` 之后的源对象仍可以被点名复位。
 
 `orm` 一侧的 `adopt_connection()` 保留：它还得把模式调成这个 `orm` 自己要的
 `auto_commit()`，而池只会复位到默认的自动提交。清理发生在归还这一刻，所以调用方对
@@ -1485,16 +1498,37 @@ public:
 
 class pooled_connection {              // move-only；析构时归还池
 public:
-    explicit operator bool() const noexcept;   // 是否仍持有有效连接
-    bool is_open() const noexcept;             // 且底层 connection 仍打开
+    explicit operator bool() const noexcept;   // 与 is_open() 同义
+    bool is_open() const noexcept;             // 租约有效且底层连接仍打开
+    connection& get() &;                       // 只在租约有效且存活期间可用
+    connection const& get() const &;
+    connection* operator->() &;
+    connection const* operator->() const &;
+    connection& get() && = delete;             // 临时租约在同一分号就归还
+    connection const& get() const && = delete;
+    connection* operator->() && = delete;
+    connection const* operator->() const && = delete;
 
 private:
-    friend class connection_pool;
-    friend class connection_pool_registry;
-    friend class orm;
-    connection& get() noexcept;        // 取用一律经 orm / 池的公共入口
-    connection* operator->() noexcept;
+    friend class connection_pool;      // 构造与归还只归池
 };
+
+`get()` / `operator->` 在租约被移动走之后抛 `uniorm_error`；右值租约上的调用被
+删除重载挡在编译期，因为临时在表达式结束时就已归还连接。从 `get()` 拿到的
+`connection&` 再移走连接（`std::move(lease.get())`）同样违约；此后租约上的
+`get()` / `operator->` 抛 `uniorm_error`（连接已无 backend），`operator bool()`
+与 `is_open()` 一致报假；析构时看到空壳则直接退役并扣回名额，而不是把它放回池。
+
+租约与在它上面开出的 `transaction` 共享同一份租约状态：租约析构、事务提交/回滚
+各放下自己那一份，最后一份结束时才把连接还给池。因此事务可以活过签发它的租约，
+而连接在事务活动期间不会被下一个借用者拿到；租约句柄也已不在时，事务一结束就把
+连接还回池。
+
+租约握的是池的共享状态而不是池对象本身：池对象先析构，最后一份租约归还时照常
+复位、入池或退役，不回头访问已经不在的池；共享状态随最后一份租约一起消失时，
+停在它里面的空闲连接随之关闭。归还走的是 `noexcept` 路径——它可能在
+`shared_ptr` 的 deleter 或事务收尾里执行，复位失败只记一条 warn 并退役该连接，
+入池失败（分配不出来）也只扣回名额，不向外抛。
 
 // 全局池注册表：orm 用连接串或四件套构造时即从这里借连接（自动池化）
 class connection_pool_registry {
@@ -1649,9 +1683,10 @@ worker 池的一条线程上。异步只回答三件事——这次同步调用�
   本会话的一个操作，因此排在它要收尾的那些写之后；句柄把内层
   `uniorm::transaction` 揣在 `shared_ptr` 里，于是提交闭包不依赖句柄还活着。
   析构是兜底：先等会话没有在飞的操作，再在当前线程上回滚一次，**允许阻塞**，
-  且不许抛。**句柄可以活过会话**：内层那把 `uniorm::transaction` 握的是会话里
-  那条连接的裸指针，而连接随 `uniorm::orm` 一起走，于是 `~orm()`
-  （`src/async/async.cpp:161`）在连接还活着时先把没闭合的句柄逐个回滚；此后
+  且不许抛。**句柄可以活过会话**：内层那把 `uniorm::transaction` 活动期间
+  握着连接所属池租约的一份共享引用（§4.9），未闭合的事务不会让连接先回池；
+  于是 `~orm()`（`src/async/async.cpp:161`）在连接还活着时先把没闭合的句柄
+  逐个回滚；此后
   `commit()`/`rollback()` 报的是"背后的会话没了"，不是踩到悬空指针。这本账记在
   会话发出处那把 `detail::session_door`（`:85`）与一份弱句柄清单上，句柄自己
   闭不上它。
@@ -2589,8 +2624,10 @@ bool log_enabled(log_level level);
   被四件套连接时抛 `capability_not_supported`；实现了那一式的则拿回原样的四件
   ——折小写只发生在查表那一步，`target` 里的 `;` 与空的 `user` 一个字符都不动）、
   `test_pool`
-  （用一个记录调用的假 backend 驱动 `connection_pool::release`：归还时回滚挂起的
-  工作并复位 autocommit，复位抛异常则该连接被淘汰且名额扣回；四件套的池 key 只到
+  （用一个记录调用的假 backend 驱动池的归还路径：归还时回滚挂起的
+  工作并复位 autocommit，复位抛异常则该连接被淘汰且名额扣回；租约上开出的
+  `transaction` 活过租约时连接仍不回池，提交后连接立即可再借；连接被移出、只剩
+  空壳的租约在访问和归还时都被拒绝而不是崩溃；四件套的池 key 只到
   scheme / target / user，换 password 仍是同一池，而同处同人的串写法另开一池；
   `orm` 也能从串换乘四件套（先交回借到的那条，两边各是一池）；被淘汰后补上的
   连接仍按四件套配方打开——池留的是配方，不是替它拼好的串；空闲期间死掉的连接
@@ -3106,10 +3143,11 @@ commit/rollback/析构回滚（libpq 那一家另钉一条：提交撞上已中�
    `array_update` / `array_delete` 三位（§5.5），按失败方向保守默认 `false`，与性能位分开。
    ~~并把 `capability_not_supported` 的抛出接上~~ **已完成**：表结构自省没有
    更慢的退路，backend 答不出时由 `connection::schema()` 抛它（§5.2）
-10. ~~池归还时的状态清理~~ **已完成**：`release` 见 `autocommit()` 为假即
-    rollback 后复位 autocommit，复位抛异常则淘汰该连接并扣回名额（见 §4.9）；
-    兜底不再只挂在 `orm` 借出侧，直接用 `connection_pool::acquire()` 的借用者
-    同样拿到干净的连接
+10. ~~池归还时的状态清理~~ **已完成**：`release` 对仍打开的连接调用
+    `connection::reset()`——手动模式先 rollback 再复位 autocommit，并清掉标识符
+    声明；重置抛异常或拿到的是关闭/移出的空壳则淘汰该连接并扣回名额（见 §4.9、
+    §4.10）。兜底不再只挂在 `orm` 借出侧，直接用 `connection_pool::acquire()`
+    的借用者同样拿到干净的连接
 11. ~~标识符逐名解析~~ **已实现**：显式 `resolve_identifiers(catalog, schema)`，
     不在 `validate()` 中隐式执行；声明保留，结果单独保存并原子安装（§4.8）。
     首版范围为 PostgreSQL、MySQL/MariaDB 的明确命名空间内普通表。公共布局和

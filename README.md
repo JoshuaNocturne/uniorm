@@ -521,9 +521,21 @@ uniorm::connection_pool pool(opts);  // connections are made lazily, on demand
 auto slot = pool.acquire();         // the same lease without the orm layer:
                                     // a move-only handle that returns the
                                     // connection when it dies
+slot->execute_update("...");        // get() / operator-> reach the connection
+                                    // while slot lives; a temporary lease is
+                                    // rejected at compile time
 std::size_t held = pool.capacity(); // also idle_count() and
                                     // heartbeats_executed()
 ```
+
+`get()` / `operator->` throw when the lease was moved from, and access through a
+temporary lease does not compile: a lease must be named so it outlives the
+connection use. A transaction begun through a lease keeps it checked out until
+the transaction ends (committed, rolled back, or destroyed), even if the lease
+itself goes out of scope first; with the lease gone, the connection returns as
+soon as the transaction ends. Moving the connection out of a lease leaves a
+shell whose `get()` / `operator->` throw; the pool retires it rather than
+handing it on.
 
 On the libpq backend `commit()` reads the session's state rather than
 trusting the answer to `COMMIT`: PostgreSQL serves a `COMMIT` that lands on

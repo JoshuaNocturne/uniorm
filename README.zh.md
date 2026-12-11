@@ -446,9 +446,18 @@ uniorm::connection_pool pool(opts);  // 连接按需懒创建
 
 auto slot = pool.acquire();         // 同样的租用，只是不套 orm 层：一个只可移动
                                     // 句柄，析构即归还
+slot->execute_update("...");        // get() / operator-> 取到里面的连接
+                                    // 只在租约存活期间可用；临时租约
+                                    // 上的访问编译期即被拒
 std::size_t held = pool.capacity(); // 另有 idle_count() 与
                                     // heartbeats_executed()
 ```
+
+`get()` / `operator->` 在租约被移动走之后抛错，临时租约上的访问则编译不过：
+租约要先命名，活得比它的使用更长。从租约上开出的事务会一直占着这条连接直到事务
+结束（提交、回滚或析构），即使租约本身先离开作用域；租约已不在时，事务一结束
+连接就回池。把连接移出租约只剩空壳时，租约上的 `get()` / `operator->` 会抛错，
+池会退役它而不是交给下一个借用者。
 
 libpq 那一家的 `commit()` 读会话状态，不认 `COMMIT` 的答话：PostgreSQL 会把落在
 已中断事务上的 `COMMIT` 当回滚执行、照样答成功。这种状态下 uniorm 改发

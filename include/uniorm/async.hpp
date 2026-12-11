@@ -826,8 +826,6 @@ private:
   // weak: closing one is the handle's own business, and ~orm() only needs the
   // ones still open to roll back before its connection goes.
   std::vector<std::weak_ptr<uniorm::transaction>> open_transactions_;
-
-  friend class transaction;
 };
 
 // Read builder with task-shaped terminals. The decoration and the rendering are

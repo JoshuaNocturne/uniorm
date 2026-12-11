@@ -1,22 +1,28 @@
 #include "uniorm/transaction.hpp"
 
+#include <utility>
+
 #include <uniorm/connection.hpp>
 #include <uniorm/log.hpp>
 
 namespace uniorm {
 
-transaction::transaction(connection& conn) : conn_(&conn) {
+bool transaction::active() const noexcept {
+  return conn_ != nullptr;
+}
+
+transaction::transaction(connection& conn)
+  : conn_(&conn), keepalive_(conn.lease_ref_.lock()) {
   // Only a transaction that switched autocommit off may switch it back on: a
   // caller who put the connection in manual mode on purpose keeps it.
   owns_mode_ = conn.autocommit();
   if (owns_mode_) {
     conn_->set_autocommit(false);
   }
-  active_ = true;
 }
 
 transaction::~transaction() {
-  if (active_) {
+  if (conn_) {
     try {
       rollback();
     } catch (...) {
@@ -30,16 +36,21 @@ transaction::~transaction() {
   }
 }
 
+void transaction::finish() noexcept {
+  conn_ = nullptr;
+  owns_mode_ = false;
+  keepalive_.reset();
+}
+
 transaction::transaction(transaction&& other) noexcept
-  : conn_(other.conn_), active_(other.active_), owns_mode_(other.owns_mode_) {
-  other.conn_ = nullptr;
-  other.active_ = false;
-  other.owns_mode_ = false;
+  : conn_(other.conn_), owns_mode_(other.owns_mode_),
+    keepalive_(std::move(other.keepalive_)) {
+  other.finish();
 }
 
 transaction& transaction::operator=(transaction&& other) noexcept {
   if (this != &other) {
-    if (active_) {
+    if (conn_) {
       try {
         rollback();
       } catch (...) {
@@ -50,35 +61,33 @@ transaction& transaction::operator=(transaction&& other) noexcept {
       }
     }
     conn_ = other.conn_;
-    active_ = other.active_;
     owns_mode_ = other.owns_mode_;
-    other.conn_ = nullptr;
-    other.active_ = false;
-    other.owns_mode_ = false;
+    keepalive_ = std::move(other.keepalive_);
+    other.finish();
   }
   return *this;
 }
 
 void transaction::commit() {
-  if (!active_) {
+  if (!conn_) {
     return;
   }
   conn_->commit();
   if (owns_mode_) {
     conn_->set_autocommit(true);
   }
-  active_ = false;
+  finish();
 }
 
 void transaction::rollback() {
-  if (!active_) {
+  if (!conn_) {
     return;
   }
   conn_->rollback();
   if (owns_mode_) {
     conn_->set_autocommit(true);
   }
-  active_ = false;
+  finish();
 }
 
 }  // namespace uniorm

@@ -89,6 +89,11 @@ public:
   // first use.
   dialect const& sql_dialect();
 
+  // Reset lease state (work, autocommit, identifier policy) for pool reuse;
+  // caches and server facts stay. Throws if the backend cannot be reset, and
+  // does nothing on a shell whose connection has been moved out.
+  void reset();
+
   // Prepared-statement cache observability (keyed by SQL text, LRU).
   unsigned long long statement_cache_hits() const;
   unsigned long long statement_cache_misses() const;
@@ -118,6 +123,9 @@ public:
   }
 
 private:
+  friend class transaction;
+  friend class pooled_connection;
+
   std::function<void(std::unique_ptr<backend::statement_iface>)> make_releaser(
     std::string key);
 
@@ -126,6 +134,10 @@ private:
   // alive past this object: a statement that outlives the connection still
   // destroys against a live parent, and the closure survives a move.
   std::shared_ptr<backend::connection_iface> backend_;
+  // A weak reference to the lease that owns this connection, if any; a
+  // transaction locks it so the lease cannot return the connection while
+  // commit or rollback may still run.
+  std::weak_ptr<void> lease_ref_;
   // Shared so result_set check-in closures can hold weak references that
   // survive even if the connection is moved.
   std::shared_ptr<detail::statement_cache> stmt_cache_;

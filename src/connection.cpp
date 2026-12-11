@@ -146,6 +146,18 @@ dialect const& connection::sql_dialect() {
   return *sql_dialect_;
 }
 
+void connection::reset() {
+  if (!backend_) {
+    return;
+  }
+  // Roll back first: enabling autocommit would commit the pending work.
+  if (!autocommit_) {
+    rollback();
+    set_autocommit(true);
+  }
+  identifier_case(std::nullopt);
+}
+
 backend::capabilities connection::caps() const noexcept {
   return backend_->caps();
 }

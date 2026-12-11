@@ -36,6 +36,49 @@ struct pool_detail::shared_state {
            options.max_idle_time;
   }
 
+  // Hand a connection back: reset it, then park it as idle or retire it.
+  // Leases call this from their destructor, which may sit under a noexcept
+  // deleter or a transaction's teardown, so it must not throw.
+  void release(connection conn) noexcept {
+    // A closed or moved-from handle has no work to roll back and cannot be
+    // pooled, so it is retired without asking the backend to reset it.
+    bool reusable = conn.is_open();
+    if (reusable) {
+      // Reset before pooling, outside the mutex: it may round-trip to the
+      // backend.
+      try {
+        conn.reset();
+      } catch (...) {
+        reusable = false;
+        try {
+          detail::log(log_level::warn, "core.pool", [] {
+            return "a connection handed back with work pending could not be "
+                   "reset, so it is closed instead of pooled: " +
+                   detail::current_exception_text();
+          });
+        } catch (...) {
+          // the record is worth less than keeping this path non-throwing
+        }
+      }
+    }
+    try {
+      std::lock_guard lock(mutex);
+      if (reusable) {
+        try {
+          idle.push_back({ std::move(conn), std::chrono::steady_clock::now() });
+        } catch (...) {
+          --created;  // could not park it: retire rather than leak the slot
+        }
+      } else {
+        --created;
+      }
+    } catch (...) {
+      // The lock itself failed: the connection closes on unwind and its slot
+      // stays counted, which only narrows the pool.
+    }
+    cv.notify_one();
+  }
+
   // One maintenance pass: drop idle-expired connections, heartbeat the rest.
   // Called by the global scheduler thread; uses only this pool's own mutex.
   void run_maintenance() {
@@ -84,6 +127,21 @@ struct pool_detail::shared_state {
       }
       cv.notify_all();
     }
+  }
+};
+
+struct pool_detail::lease_state {
+  // The pool's shared half, not the pool object: a lease can outlive a
+  // locally scoped pool (a transaction may hold it), and handing the
+  // connection back must not reach through a dead owner.
+  std::shared_ptr<shared_state> state;
+  connection conn;
+
+  lease_state(std::shared_ptr<shared_state> state, connection conn)
+    : state(std::move(state)), conn(std::move(conn)) {}
+
+  ~lease_state() {
+    state->release(std::move(conn));
   }
 };
 
@@ -212,19 +270,28 @@ pooled_connection connection_pool::acquire() {
   while (true) {
     if (!impl_->idle.empty()) {
       {
-        pool_detail::shared_state::idle_entry e = std::move(impl_->idle.back());
+        pool_detail::shared_state::idle_entry entry =
+          std::move(impl_->idle.back());
         impl_->idle.pop_back();
-        bool const expired = impl_->expired(e);
+        bool const expired = impl_->expired(entry);
         lock.unlock();
         // A connection that died while idle is retired, not handed on.
         // is_open() is the backend's own liveness answer, read off the mutex: a
         // local check (ODBC's dead attribute, libpq's PQstatus), not a round
         // trip.
-        if (!expired && e.conn.is_open()) {
-          return pooled_connection(this, std::move(e.conn));
+        if (!expired && entry.conn.is_open()) {
+          try {
+            return pooled_connection(impl_, std::move(entry.conn));
+          } catch (...) {
+            lock.lock();
+            --impl_->created;
+            lock.unlock();
+            impl_->cv.notify_one();
+            throw;
+          }
         }
-        // e is destroyed here, off the mutex: closing a connection can block on
-        // the server, and the pool lock must not be held across that.
+        // entry is destroyed here, off the mutex: closing a connection can
+        // block on the server, and the pool lock must not be held across that.
       }
       lock.lock();
       --impl_->created;
@@ -238,7 +305,7 @@ pooled_connection connection_pool::acquire() {
         connection conn =
           std::visit([](auto const& what) { return connection(what); },
             impl_->options.target);
-        return pooled_connection(this, std::move(conn));
+        return pooled_connection(impl_, std::move(conn));
       } catch (...) {
         {
           std::lock_guard relock(impl_->mutex);
@@ -269,67 +336,67 @@ unsigned long long connection_pool::heartbeats_executed() const {
   return impl_->heartbeats.load();
 }
 
-void connection_pool::release(connection conn) {
-  // Pending work belongs to a lease nobody drives any more: drop it rather
-  // than let the next borrower inherit it. Round trips, so off the mutex.
-  bool reusable = true;
-  try {
-    if (!conn.autocommit()) {
-      conn.rollback();
-      conn.set_autocommit(true);
-    }
-  } catch (...) {
-    reusable = false;
-    detail::log(log_level::warn, "core.pool", [] {
-      return "a connection handed back with work pending could not be reset, "
-             "so it is closed instead of pooled: " +
-             detail::current_exception_text();
-    });
-  }
-  {
-    std::lock_guard lock(impl_->mutex);
-    if (reusable) {
-      impl_->idle.push_back(
-        { std::move(conn), std::chrono::steady_clock::now() });
-    } else {
-      --impl_->created;  // unusable: retired instead of handed on
-    }
-  }
-  impl_->cv.notify_one();
+pooled_connection::pooled_connection(
+  std::shared_ptr<pool_detail::shared_state> state, connection conn)
+  : lease_(std::make_shared<pool_detail::lease_state>(
+      std::move(state), std::move(conn))),
+    conn_(&lease_->conn), valid_(true) {
+  lease_->conn.lease_ref_ = lease_;
 }
 
-pooled_connection::pooled_connection(connection_pool* pool, connection conn)
-  : pool_(pool), conn_(std::move(conn)), valid_(true) {}
-
-pooled_connection::~pooled_connection() {
-  if (valid_ && pool_) {
-    pool_->release(std::move(conn_));
-  }
-}
+pooled_connection::~pooled_connection() = default;
 
 pooled_connection::pooled_connection(pooled_connection&& other) noexcept
-  : pool_(other.pool_), conn_(std::move(other.conn_)), valid_(other.valid_) {
-  other.pool_ = nullptr;
+  : lease_(std::move(other.lease_)), conn_(other.conn_), valid_(other.valid_) {
+  other.conn_ = nullptr;
   other.valid_ = false;
 }
 
 pooled_connection& pooled_connection::operator=(
   pooled_connection&& other) noexcept {
   if (this != &other) {
-    if (valid_ && pool_) {
-      pool_->release(std::move(conn_));
-    }
-    pool_ = other.pool_;
-    conn_ = std::move(other.conn_);
+    lease_ = std::move(other.lease_);
+    conn_ = other.conn_;
     valid_ = other.valid_;
-    other.pool_ = nullptr;
+    other.conn_ = nullptr;
     other.valid_ = false;
   }
   return *this;
 }
 
+pooled_connection::operator bool() const noexcept {
+  return is_open();
+}
+
 bool pooled_connection::is_open() const noexcept {
-  return valid_ && conn_.is_open();
+  return valid_ && conn_ && conn_->is_open();
+}
+
+connection& pooled_connection::get() & {
+  require_valid();
+  return *conn_;
+}
+
+connection const& pooled_connection::get() const& {
+  require_valid();
+  return *conn_;
+}
+
+connection* pooled_connection::operator->() & {
+  require_valid();
+  return conn_;
+}
+
+connection const* pooled_connection::operator->() const& {
+  require_valid();
+  return conn_;
+}
+
+void pooled_connection::require_valid() const {
+  if (!valid_ || !conn_ || !conn_->is_open()) {
+    throw uniorm_error(
+      "pooled_connection: the lease no longer holds an open connection");
+  }
 }
 
 // --- connection_pool_registry ---

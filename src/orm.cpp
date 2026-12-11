@@ -78,7 +78,7 @@ void orm::disconnect() {
 }
 
 void orm::ensure_connected() const {
-  if (!pooled_conn_ || !pooled_conn_->get().is_open()) {
+  if (!pooled_conn_ || !pooled_conn_->is_open()) {
     throw uniorm_error("orm: not connected; call connect() first");
   }
 }
@@ -341,7 +341,7 @@ bool orm::auto_commit() const noexcept {
 void orm::auto_commit(bool enabled) {
   // Set the connection first: a throw must not leave this orm reporting a
   // mode its connection is not in.
-  if (pooled_conn_ && pooled_conn_->get().is_open()) {
+  if (pooled_conn_ && pooled_conn_->is_open()) {
     pooled_conn_->get().set_autocommit(enabled);
   }
   auto_commit_ = enabled;
@@ -352,7 +352,7 @@ std::optional<dialect::identifier_case> orm::identifier_case() const noexcept {
 }
 
 void orm::identifier_case(std::optional<dialect::identifier_case> policy) {
-  if (pooled_conn_ && pooled_conn_->get().is_open()) {
+  if (pooled_conn_ && pooled_conn_->is_open()) {
     pooled_conn_->get().identifier_case(policy);
   }
   identifiers_ = policy;

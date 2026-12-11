@@ -307,9 +307,6 @@ public:
   connection& native_connection();
 
 private:
-  friend class update_builder;
-  friend class remove_builder;
-
   std::optional<pooled_connection> pooled_conn_;
   std::unordered_map<std::type_index, entity_meta> entities_;
   std::size_t row_array_size_ = default_row_array_size;

@@ -6,9 +6,11 @@
 // connections and drops any whose idle time exceeds max_idle_time or whose
 // heartbeat fails. Connections idle beyond max_idle_time are also dropped
 // when handed out by acquire(). A connection coming back is reset first:
-// pending work is rolled back and autocommit restored, or it is retired if
-// that fails. The pool must outlive all connections still checked out
-// from it.
+// pending work is rolled back, autocommit restored, and any identifier policy
+// cleared, or it is retired if that fails. A transaction begun on a lease
+// keeps the connection checked out while it is active. A checked-out
+// connection keeps the pool's shared state alive, so a lease may outlive the
+// pool object that issued it.
 
 #include <chrono>
 #include <cstddef>
@@ -40,6 +42,11 @@ struct pool_options {
   std::string heartbeat_sql = "SELECT 1";
 };
 
+namespace pool_detail {
+struct lease_state;
+struct shared_state;  // pool internals, shared with the global scheduler
+}  // namespace pool_detail
+
 class connection_pool;
 
 class UNIORM_API pooled_connection {
@@ -52,39 +59,35 @@ public:
   pooled_connection(pooled_connection const&) = delete;
   pooled_connection& operator=(pooled_connection const&) = delete;
 
-  explicit operator bool() const noexcept {
-    return valid_;
-  }
+  explicit operator bool() const noexcept;
 
   bool is_open() const noexcept;
 
+  // The leased connection, valid while this handle still holds it.
+  connection& get() &;
+  connection const& get() const&;
+  connection* operator->() &;
+  connection const* operator->() const&;
+
+  // A temporary returns its connection to the pool at the same semicolon.
+  connection& get() && = delete;
+  connection const& get() const&& = delete;
+  connection* operator->() && = delete;
+  connection const* operator->() const&& = delete;
+
 private:
   friend class connection_pool;
-  friend class connection_pool_registry;
-  friend class orm;
-  pooled_connection(connection_pool* pool, connection conn);
+  pooled_connection(
+    std::shared_ptr<pool_detail::shared_state> state, connection conn);
 
-  connection& get() noexcept {
-    return conn_;
-  }
-  connection const& get() const noexcept {
-    return conn_;
-  }
-  connection* operator->() noexcept {
-    return &conn_;
-  }
-  connection const* operator->() const noexcept {
-    return &conn_;
-  }
+  void require_valid() const;
 
-  connection_pool* pool_ = nullptr;
-  connection conn_;
+  // Shared with any transaction begun on this lease, so the connection is
+  // returned to the pool only after both have ended.
+  std::shared_ptr<pool_detail::lease_state> lease_;
+  connection* conn_ = nullptr;
   bool valid_ = false;
 };
-
-namespace pool_detail {
-struct shared_state;  // pool internals, shared with the global scheduler
-}  // namespace pool_detail
 
 class UNIORM_API connection_pool {
 public:
@@ -105,9 +108,6 @@ public:
   unsigned long long heartbeats_executed() const;
 
 private:
-  friend class pooled_connection;
-  void release(connection conn);
-
   std::shared_ptr<pool_detail::shared_state>
     impl_;  // scheduler holds weak refs
 };

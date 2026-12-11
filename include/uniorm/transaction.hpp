@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include <uniorm/export.hpp>
 
 namespace uniorm {
@@ -23,15 +25,18 @@ public:
   void commit();
   void rollback();
 
-  bool active() const noexcept {
-    return active_;
-  }
+  bool active() const noexcept;
 
 private:
+  // Every way a transaction ends goes through here, so "still live" has one
+  // carrier and cannot drift between flags.
+  void finish() noexcept;
+
   connection* conn_ = nullptr;
-  bool active_ = false;
   // Whether this transaction is the one that turned autocommit off.
   bool owns_mode_ = false;
+  // Keeps a pooled connection's lease alive until this handle ends.
+  std::shared_ptr<void> keepalive_;
 };
 
 }  // namespace uniorm

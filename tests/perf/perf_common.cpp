@@ -16,8 +16,6 @@ using namespace uniorm;
 namespace uniorm::perf {
 namespace {
 
-int const k_runs = 3;
-
 struct projection_row {
   std::int64_t id;
   std::string name;
@@ -46,7 +44,7 @@ orm build_registry(std::string const& connect_string) {
     .column("name", &Bench::name)
     .column("score", &Bench::score)
     .column("note", &Bench::note);
-  registry.row_array_size(1000);
+  registry.row_array_size(k_batch);
   return registry;
 }
 
@@ -57,23 +55,8 @@ orm build_conv_registry(std::string const& connect_string) {
     .column("name", &BenchConv::name)
     .column("score", &BenchConv::score)
     .column("note", &BenchConv::note);
-  registry.row_array_size(1000);
+  registry.row_array_size(k_batch);
   return registry;
-}
-
-std::vector<Bench> make_even_rows(std::size_t count) {
-  std::vector<Bench> rows;
-  for (std::size_t index = 0; index < count; index += 2) {
-    Bench row;
-    row.id = static_cast<std::int64_t>(index);
-    row.name = "row-" + std::to_string(index);
-    row.score = static_cast<std::int32_t>(index % 1000);
-    if (index % 4 != 0) {
-      row.note = "note-" + std::to_string(index);
-    }
-    rows.push_back(std::move(row));
-  }
-  return rows;
 }
 
 }  // namespace
@@ -90,6 +73,11 @@ void report(char const* name, std::size_t rows, perf_clock::duration elapsed,
   if (collect != nullptr) {
     collect->push_back({ name, rows, ms });
   }
+}
+
+void begin_case_table(char const* banner) {
+  std::printf("\n%s\n", banner);
+  std::printf("%-34s %12s %14s\n", "benchmark", "time", "throughput");
 }
 
 void print_comparison_table(std::vector<bench_result> const& orm_results,
@@ -142,6 +130,21 @@ std::vector<Bench> make_rows(std::size_t count) {
   std::vector<Bench> rows;
   rows.reserve(count);
   for (std::size_t index = 0; index < count; ++index) {
+    Bench row;
+    row.id = static_cast<std::int64_t>(index);
+    row.name = "row-" + std::to_string(index);
+    row.score = static_cast<std::int32_t>(index % 1000);
+    if (index % 4 != 0) {
+      row.note = "note-" + std::to_string(index);
+    }
+    rows.push_back(std::move(row));
+  }
+  return rows;
+}
+
+std::vector<Bench> make_even_rows(std::size_t count) {
+  std::vector<Bench> rows;
+  for (std::size_t index = 0; index < count; index += 2) {
     Bench row;
     row.id = static_cast<std::int64_t>(index);
     row.name = "row-" + std::to_string(index);
@@ -242,6 +245,14 @@ void fail(std::string const& context) {
   std::exit(1);
 }
 
+void expect_rows(char const* what, std::size_t counted, std::size_t wanted) {
+  if (counted == wanted) {
+    return;
+  }
+  fail(what + std::string(": ") + std::to_string(counted) + " of " +
+       std::to_string(wanted) + " rows");
+}
+
 std::vector<bench_result> run_orm_benchmarks(
   leg_face const& face, std::size_t rows) {
   std::vector<bench_result> results;
@@ -268,8 +279,7 @@ std::vector<bench_result> run_orm_benchmarks(
   }
 
   std::printf("rows per case: %zu (best of %d runs)\n", rows, k_runs);
-  std::printf("\n[uniorm over the %s backend]\n", face.scheme.c_str());
-  std::printf("%-34s %12s %14s\n", "benchmark", "time", "throughput");
+  begin_case_table(("[uniorm over the " + face.scheme + " backend]").c_str());
 
   std::vector<Bench> source = make_rows(rows);
 
@@ -279,87 +289,50 @@ std::vector<bench_result> run_orm_benchmarks(
     fresh.insert(source);
     fresh.clear_statement_cache();
 
-    std::vector<Bench> updated = source;
-    for (auto& row : updated) {
+    std::vector<Bench> raised = source;
+    for (auto& row : raised) {
       row.score += 1;
     }
     auto start = perf_clock::now();
-    fresh.update(updated);
-    double const ms =
-      std::chrono::duration<double, std::milli>(perf_clock::now() - start)
-        .count();
-    std::printf("update (fresh orm, no prior cache)  %8.2f ms %12.1f krows/s\n",
-      ms, static_cast<double>(rows) / ms);
+    fresh.update(raised);
+    report(
+      "update (fresh orm, no prior cache)", rows, perf_clock::now() - start);
   }
+
+  auto const clear_table = [&] {
+    conn.execute_update(std::string("DELETE FROM ") + table_name());
+  };
 
   std::size_t inserted = 0;
-  {
-    perf_clock::duration best = perf_clock::duration::max();
-    for (int run = 0; run < k_runs; ++run) {
-      conn.execute_update(std::string("DELETE FROM ") + table_name());
-      auto start = perf_clock::now();
-      inserted = registry.insert(source);
-      auto elapsed = perf_clock::now() - start;
-      if (elapsed < best) {
-        best = elapsed;
-      }
-    }
-    report("insert (batch)", rows, best, &results);
-  }
-  if (inserted != rows) {
-    fail("inserted " + std::to_string(inserted) + " of " +
-         std::to_string(rows) + " rows");
-  }
+  report("insert (batch)", rows,
+    best_of(
+      clear_table, [&] { inserted = registry.insert(source); }, k_runs),
+    &results);
+  expect_rows("insert", inserted, rows);
 
   std::size_t updated = 0;
-  {
-    registry.clear_statement_cache();
-    perf_clock::duration best = perf_clock::duration::max();
-    for (int run = 0; run < k_runs; ++run) {
-      // The scores go back to what the table holds before the timed pass, so
-      // every run updates the same number of rows to the same new values.
-      if (run > 0) {
-        registry.update(source);
-      }
-      std::vector<Bench> raised = source;
-      for (auto& row : raised) {
-        row.score += 1;
-      }
-      auto start = perf_clock::now();
-      updated = registry.update(raised);
-      auto elapsed = perf_clock::now() - start;
-      if (elapsed < best) {
-        best = elapsed;
-      }
+  registry.clear_statement_cache();
+  // The scores go back to what the table holds before the timed pass, so
+  // every run updates the same number of rows to the same new values.
+  auto const level_scores = [&] { registry.update(source); };
+  auto const raise_scores = [&] {
+    std::vector<Bench> raised = source;
+    for (auto& row : raised) {
+      row.score += 1;
     }
-    report("update (batch)", rows, best, &results);
-  }
-  if (updated != rows) {
-    fail("updated " + std::to_string(updated) + " of " + std::to_string(rows) +
-         " rows");
-  }
+    updated = registry.update(raised);
+  };
+  report("update (batch)", rows,
+    best_of_restored(level_scores, raise_scores, k_runs), &results);
+  expect_rows("update", updated, rows);
 
   std::vector<Bench> even = make_even_rows(rows);
   std::size_t deleted = 0;
-  {
-    perf_clock::duration best = perf_clock::duration::max();
-    for (int run = 0; run < k_runs; ++run) {
-      if (run > 0) {
-        registry.insert(even);
-      }
-      auto start = perf_clock::now();
-      deleted = registry.remove(even);
-      auto elapsed = perf_clock::now() - start;
-      if (elapsed < best) {
-        best = elapsed;
-      }
-    }
-    report("delete (batch)", even.size(), best, &results);
-  }
-  if (deleted != even.size()) {
-    fail("deleted " + std::to_string(deleted) + " of " +
-         std::to_string(even.size()) + " rows");
-  }
+  report("delete (batch)", even.size(),
+    best_of_restored([&] { registry.insert(even); },
+      [&] { deleted = registry.remove(even); }, k_runs),
+    &results);
+  expect_rows("delete", deleted, even.size());
   registry.insert(even);
 
   std::string const select_all =
@@ -370,9 +343,7 @@ std::vector<bench_result> run_orm_benchmarks(
     best_of(
       [&] { entity_rows = registry.query<Bench>().all().size(); }, k_runs),
     &results);
-  if (entity_rows != rows) {
-    fail("entity query returned " + std::to_string(entity_rows) + " rows");
-  }
+  expect_rows("entity query", entity_rows, rows);
 
   std::size_t projected = 0;
   report("query projection (with string)", rows,
@@ -380,9 +351,7 @@ std::vector<bench_result> run_orm_benchmarks(
       [&] { projected = registry.query<projection_row>(select_all).size(); },
       k_runs),
     &results);
-  if (projected != rows) {
-    fail("projection returned " + std::to_string(projected) + " rows");
-  }
+  expect_rows("projection", projected, rows);
 
   std::size_t simple_rows = 0;
   report("query projection (POD only)", rows,
@@ -395,9 +364,7 @@ std::vector<bench_result> run_orm_benchmarks(
       },
       k_runs),
     &results);
-  if (simple_rows != rows) {
-    fail("POD projection returned " + std::to_string(simple_rows) + " rows");
-  }
+  expect_rows("POD projection", simple_rows, rows);
 
   std::string const id_label = fold_label(face, "id");
   std::size_t dynamic_rows = 0;
@@ -414,9 +381,7 @@ std::vector<bench_result> run_orm_benchmarks(
       },
       k_runs),
     &results);
-  if (dynamic_rows != rows) {
-    fail("dynamic query returned " + std::to_string(dynamic_rows) + " rows");
-  }
+  expect_rows("dynamic query", dynamic_rows, rows);
 
   report("query one() (direct bind)", 1,
     best_of(
@@ -432,41 +397,25 @@ std::vector<bench_result> run_orm_benchmarks(
   report("query count()", 1,
     best_of([&] { counted = registry.query<Bench>().count(); }, k_runs),
     &results);
-  if (counted != static_cast<std::int64_t>(rows)) {
-    fail("count() returned " + std::to_string(counted));
-  }
+  expect_rows("count()", static_cast<std::size_t>(counted), rows);
 
   std::printf("\n[converter field vs plain field, same columns]\n");
 
   std::vector<BenchConv> conv_source = make_conv_rows(rows);
   std::size_t conv_inserted = 0;
-  {
-    perf_clock::duration best = perf_clock::duration::max();
-    for (int run = 0; run < k_runs; ++run) {
-      conn.execute_update(std::string("DELETE FROM ") + table_name());
-      auto start = perf_clock::now();
-      conv_inserted = conv_registry.insert(conv_source);
-      auto elapsed = perf_clock::now() - start;
-      if (elapsed < best) {
-        best = elapsed;
-      }
-    }
-    report("insert (batch, converter field)", rows, best, &results);
-  }
-  if (conv_inserted != rows) {
-    fail("converter insert wrote " + std::to_string(conv_inserted) + " of " +
-         std::to_string(rows) + " rows");
-  }
+  report("insert (batch, converter field)", rows,
+    best_of(
+      clear_table, [&] { conv_inserted = conv_registry.insert(conv_source); },
+      k_runs),
+    &results);
+  expect_rows("converter insert", conv_inserted, rows);
 
   std::size_t conv_read = 0;
   report("query entity all (converter field)", rows,
     best_of([&] { conv_read = conv_registry.query<BenchConv>().all().size(); },
       k_runs),
     &results);
-  if (conv_read != rows) {
-    fail(
-      "converter entity query returned " + std::to_string(conv_read) + " rows");
-  }
+  expect_rows("converter entity query", conv_read, rows);
   // Untimed, and a read of its own: a decode that quietly produced nothing
   // would still have counted these rows above.
   for (auto const& entry : conv_registry.query<BenchConv>().all()) {
@@ -486,16 +435,32 @@ std::vector<bench_result> run_orm_benchmarks(
       },
       k_runs),
     &results);
-  if (conv_projected != rows) {
-    fail("converter projection returned " + std::to_string(conv_projected) +
-         " rows");
-  }
+  expect_rows("converter projection", conv_projected, rows);
   return results;
 }
 
 void drop_bench_table(std::string const& connect_string) {
   connection conn(connect_string);
   conn.execute_update(std::string("DROP TABLE ") + table_name());
+}
+
+int run_leg(std::string const& scheme,
+  std::vector<bench_result> (*native_half)(leg_face const&, std::size_t)) {
+  leg_face face;
+  std::size_t rows = 0;
+  if (!open_leg(scheme, face, rows)) {
+    return 77;
+  }
+  try {
+    auto orm_results = run_orm_benchmarks(face, rows);
+    auto raw_results = native_half(face, rows);
+    print_comparison_table(orm_results, raw_results);
+    drop_bench_table(face.connect_string);
+  } catch (std::exception const& error) {
+    std::printf("FATAL: unexpected exception: %s\n", error.what());
+    return 1;
+  }
+  return 0;
 }
 
 }  // namespace uniorm::perf

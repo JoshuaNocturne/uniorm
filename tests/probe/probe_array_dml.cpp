@@ -171,13 +171,10 @@ int main() {
   red |= check_op("insert", table.array_insert, ground.insert);
   red |= check_op("update", table.array_update, ground.update);
   red |= check_op("delete", table.array_delete, ground.remove);
-  if (table.array_rowcount_totals != ground.totals) {
-    std::printf("  totals: RED table says %d but measurement tallies %d\n",
-      table.array_rowcount_totals ? 1 : 0, ground.totals ? 1 : 0);
-    red = true;
-  } else {
-    std::printf("  totals: agrees (%d)\n", ground.totals ? 1 : 0);
-  }
+  // A tally is a verdict of its own: it either held at every swept size or it
+  // did not, which is the same shape check_op already reads.
+  red |= check_op("totals", table.array_rowcount_totals,
+    ground.totals ? detail::probe_outcome::pass : detail::probe_outcome::fail);
 
   conn.close();
   if (red) {

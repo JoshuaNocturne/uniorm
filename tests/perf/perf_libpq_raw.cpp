@@ -23,9 +23,6 @@ using namespace uniorm;
 
 namespace {
 
-int const k_runs = 3;
-std::size_t const k_batch = 1000;
-
 [[noreturn]] void native_fail(std::string const& context, PGresult* result) {
   std::string detail = "no answer";
   if (result != nullptr) {
@@ -161,25 +158,19 @@ std::vector<perf::bench_result> run_raw_benchmarks(
   perf::leg_face const& face, std::size_t rows) {
   std::vector<perf::bench_result> results;
   std::string const table = perf::table_name();
-  std::printf("\n[raw libpq baseline]\n");
-  std::printf("%-34s %12s %14s\n", "benchmark", "time", "throughput");
+  perf::begin_case_table("[raw libpq baseline]");
 
   native_session session(face.connect_string);
   std::vector<Bench> source = perf::make_rows(rows);
-  std::vector<Bench> even;
-  for (std::size_t index = 0; index < rows; index += 2) {
-    even.push_back(source[index]);
-  }
+  std::vector<Bench> even = perf::make_even_rows(rows);
+  std::string const insert_sql =
+    "INSERT INTO " + table + " (id, name, score, note) VALUES ($1, $2, $3, $4)";
 
   // One prepared statement per row, in one transaction: the calls the plugin's
   // own batch makes, with nothing layered above them.
   std::size_t inserted = 0;
   {
-    native_statement ins(session, "insert",
-      "INSERT INTO " + table +
-        " (id, name, score, note) VALUES "
-        "($1, $2, $3, $4)",
-      4);
+    native_statement ins(session, "insert", insert_sql, 4);
     perf::report("insert (batch)", rows,
       perf::best_of(
         [&] {
@@ -195,17 +186,14 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           }
           session.run("COMMIT", "commit the raw insert transaction");
         },
-        k_runs),
+        perf::k_runs),
       &results);
   }
-  if (inserted != rows) {
-    perf::fail("raw insert wrote " + std::to_string(inserted) + " of " +
-               std::to_string(rows) + " rows");
-  }
-  if (session.scalar("SELECT count(*) FROM " + table,
-        "count after the raw insert") != static_cast<std::int64_t>(rows)) {
-    perf::fail("the table does not hold the rows the raw insert wrote");
-  }
+  perf::expect_rows("raw insert", inserted, rows);
+  perf::expect_rows("raw insert counted by the server",
+    static_cast<std::size_t>(session.scalar(
+      "SELECT count(*) FROM " + table, "count after the raw insert")),
+    rows);
 
   // What a client written against this server would do instead.
   {
@@ -218,8 +206,8 @@ std::vector<perf::bench_result> run_raw_benchmarks(
         [&] {
           session.run("BEGIN", "open the list insert transaction");
           listed = 0;
-          for (std::size_t first = 0; first < rows; first += k_batch) {
-            std::size_t const count = std::min(k_batch, rows - first);
+          for (std::size_t first = 0; first < rows; first += perf::k_batch) {
+            std::size_t const count = std::min(perf::k_batch, rows - first);
             std::string sql =
               "INSERT INTO " + table + " (id, name, score, note) VALUES ";
             for (std::size_t index = 0; index < count; ++index) {
@@ -235,10 +223,7 @@ std::vector<perf::bench_result> run_raw_benchmarks(
         },
         1),
       &results);
-    if (listed != rows) {
-      perf::fail("the list insert wrote " + std::to_string(listed) + " of " +
-                 std::to_string(rows) + " rows");
-    }
+    perf::expect_rows("raw list insert", listed, rows);
   }
 
   std::size_t updated = 0;
@@ -259,24 +244,17 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           }
           session.run("COMMIT", "commit the raw update transaction");
         },
-        k_runs),
+        perf::k_runs),
       &results);
   }
-  if (updated != rows) {
-    perf::fail("raw update reached " + std::to_string(updated) + " of " +
-               std::to_string(rows) + " rows");
-  }
+  perf::expect_rows("raw update", updated, rows);
 
   std::size_t const delete_count = even.size();
   std::size_t deleted = 0;
   {
     native_statement del(
       session, "delete", "DELETE FROM " + table + " WHERE id = $1", 1);
-    native_statement restore(session, "restore",
-      "INSERT INTO " + table +
-        " (id, name, score, note) VALUES "
-        "($1, $2, $3, $4)",
-      4);
+    native_statement restore(session, "restore", insert_sql, 4);
     // The rows a pass removes go back between passes, untimed, so each pass is
     // asked to delete the same number of them rather than nothing at all.
     auto put_back = [&] {
@@ -285,33 +263,25 @@ std::vector<perf::bench_result> run_raw_benchmarks(
         PQclear(restore.run(bound.values, 4));
       }
     };
-    perf::perf_clock::duration best = perf::perf_clock::duration::max();
-    for (int pass = 0; pass < k_runs; ++pass) {
-      if (pass > 0) {
-        put_back();
-      }
-      auto start = perf::perf_clock::now();
-      session.run("BEGIN", "open the raw delete transaction");
-      deleted = 0;
-      for (auto const& entry : even) {
-        std::string id = std::to_string(entry.id);
-        char const* values[1] = { id.c_str() };
-        PQclear(del.run(values, 1));
-        ++deleted;
-      }
-      session.run("COMMIT", "commit the raw delete transaction");
-      auto const elapsed = perf::perf_clock::now() - start;
-      if (elapsed < best) {
-        best = elapsed;
-      }
-    }
-    perf::report("delete (batch)", delete_count, best, &results);
+    perf::report("delete (batch)", delete_count,
+      perf::best_of_restored(
+        put_back,
+        [&] {
+          session.run("BEGIN", "open the raw delete transaction");
+          deleted = 0;
+          for (auto const& entry : even) {
+            std::string id = std::to_string(entry.id);
+            char const* values[1] = { id.c_str() };
+            PQclear(del.run(values, 1));
+            ++deleted;
+          }
+          session.run("COMMIT", "commit the raw delete transaction");
+        },
+        perf::k_runs),
+      &results);
     put_back();
   }
-  if (deleted != delete_count) {
-    perf::fail("raw delete removed " + std::to_string(deleted) + " of " +
-               std::to_string(delete_count) + " rows");
-  }
+  perf::expect_rows("raw delete", deleted, delete_count);
 
   std::string const select_all = "SELECT id, name, score, note FROM " + table;
 
@@ -338,12 +308,10 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           }
           PQclear(answer);
         },
-        k_runs),
+        perf::k_runs),
       &results);
   }
-  if (fetched_rows != rows) {
-    perf::fail("raw fetch returned " + std::to_string(fetched_rows) + " rows");
-  }
+  perf::expect_rows("raw fetch", fetched_rows, rows);
 
   std::size_t assembled = 0;
   {
@@ -370,12 +338,10 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           PQclear(answer);
           assembled = entities.size();
         },
-        k_runs),
+        perf::k_runs),
       &results);
   }
-  if (assembled != rows) {
-    perf::fail("raw assemble returned " + std::to_string(assembled) + " rows");
-  }
+  perf::expect_rows("raw assemble", assembled, rows);
 
   {
     native_statement one(session, "one", select_all + " LIMIT $1", 1);
@@ -389,7 +355,7 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           }
           PQclear(answer);
         },
-        k_runs),
+        perf::k_runs),
       &results);
   }
 
@@ -400,13 +366,12 @@ std::vector<perf::bench_result> run_raw_benchmarks(
       perf::best_of(
         [&] {
           PGresult* answer = total.run(nullptr, 0);
-          if (std::strtoll(PQgetvalue(answer, 0, 0), nullptr, 10) !=
-              static_cast<std::int64_t>(rows)) {
-            perf::fail("raw count() answered a different table");
-          }
+          std::size_t const held = static_cast<std::size_t>(
+            std::strtoll(PQgetvalue(answer, 0, 0), nullptr, 10));
           PQclear(answer);
+          perf::expect_rows("raw count()", held, rows);
         },
-        k_runs),
+        perf::k_runs),
       &results);
   }
   return results;

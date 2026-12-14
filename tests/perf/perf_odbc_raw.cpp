@@ -156,6 +156,44 @@ void set_paramset(raw_statement& stmt, std::size_t count, char const* context) {
     SQL_HANDLE_STMT, stmt.stmt, context);
 }
 
+// One block of fetched rows: the arrays a block fetch lands in plus the binding
+// that points the statement at them. Both read cases want the same columns in
+// the same slots; only what they do with a block differs.
+struct fetch_buffers {
+  std::vector<SQLBIGINT> ids;
+  std::vector<char> names;
+  std::vector<SQLINTEGER> scores;
+  std::vector<char> notes;
+  std::vector<SQLLEN> id_inds;
+  std::vector<SQLLEN> name_inds;
+  std::vector<SQLLEN> score_inds;
+  std::vector<SQLLEN> note_inds;
+  SQLULEN rows_fetched = 0;
+
+  fetch_buffers(std::size_t count, raw_statement& query)
+    : ids(count), names(count * 65), scores(count), notes(count * 65),
+      id_inds(count), name_inds(count), score_inds(count), note_inds(count) {
+    odbc_check(SQLSetStmtAttr(query.stmt, SQL_ATTR_ROW_ARRAY_SIZE,
+                 reinterpret_cast<SQLPOINTER>(count), 0),
+      SQL_HANDLE_STMT, query.stmt, "set row array size");
+    odbc_check(
+      SQLSetStmtAttr(query.stmt, SQL_ATTR_ROWS_FETCHED_PTR, &rows_fetched, 0),
+      SQL_HANDLE_STMT, query.stmt, "set rows fetched ptr");
+    odbc_check(SQLBindCol(query.stmt, 1, SQL_C_SBIGINT, ids.data(),
+                 sizeof(SQLBIGINT), id_inds.data()),
+      SQL_HANDLE_STMT, query.stmt, "bindcol 1");
+    odbc_check(
+      SQLBindCol(query.stmt, 2, SQL_C_CHAR, names.data(), 65, name_inds.data()),
+      SQL_HANDLE_STMT, query.stmt, "bindcol 2");
+    odbc_check(SQLBindCol(query.stmt, 3, SQL_C_SLONG, scores.data(),
+                 sizeof(SQLINTEGER), score_inds.data()),
+      SQL_HANDLE_STMT, query.stmt, "bindcol 3");
+    odbc_check(
+      SQLBindCol(query.stmt, 4, SQL_C_CHAR, notes.data(), 65, note_inds.data()),
+      SQL_HANDLE_STMT, query.stmt, "bindcol 4");
+  }
+};
+
 // The even ids, in the driver's own array binding.
 void write_even_rows(raw_connection& session, std::string const& table,
   std::size_t rows, std::size_t batch_size) {
@@ -197,13 +235,11 @@ void write_even_rows(raw_connection& session, std::string const& table,
 std::vector<perf::bench_result> run_raw_benchmarks(
   perf::leg_face const& face, std::size_t rows) {
   std::vector<perf::bench_result> results;
-  int const runs = 3;
   std::string const table = perf::table_name();
-  std::printf("\n[raw ODBC baseline]\n");
-  std::printf("%-34s %12s %14s\n", "benchmark", "time", "throughput");
+  perf::begin_case_table("[raw ODBC baseline]");
 
   raw_connection session(face.connect_string);
-  std::size_t const batch_size = 1000;
+  std::size_t const batch_size = perf::k_batch;
 
   {
     raw_statement clear(session.dbc, "DELETE FROM " + table);
@@ -244,10 +280,7 @@ std::vector<perf::bench_result> run_raw_benchmarks(
         1),
       &results);
   }
-  if (batch_inserted != rows) {
-    perf::fail("raw batch inserted " + std::to_string(batch_inserted) + " of " +
-               std::to_string(rows) + " rows");
-  }
+  perf::expect_rows("raw batch insert", batch_inserted, rows);
 
   std::size_t batch_updated = 0;
   {
@@ -285,13 +318,10 @@ std::vector<perf::bench_result> run_raw_benchmarks(
             batch_updated += count;
           }
         },
-        runs),
+        perf::k_runs),
       &results);
   }
-  if (batch_updated != rows) {
-    perf::fail("raw batch updated " + std::to_string(batch_updated) + " of " +
-               std::to_string(rows) + " rows");
-  }
+  perf::expect_rows("raw batch update", batch_updated, rows);
 
   // The same update with all three written columns, which is what a driver
   // costs when the text of a row travels with its numbers.
@@ -333,14 +363,10 @@ std::vector<perf::bench_result> run_raw_benchmarks(
             batch_updated_varchar += count;
           }
         },
-        runs),
+        perf::k_runs),
       &results);
   }
-  if (batch_updated_varchar != rows) {
-    perf::fail("raw batch updated (varchar) " +
-               std::to_string(batch_updated_varchar) + " of " +
-               std::to_string(rows) + " rows");
-  }
+  perf::expect_rows("raw batch update (varchar)", batch_updated_varchar, rows);
 
   // The same bytes again, this time with one handle reset and rebound between
   // batches -- the shape a cached statement of the library's own takes.
@@ -381,14 +407,10 @@ std::vector<perf::bench_result> run_raw_benchmarks(
             batch_updated_reuse += count;
           }
         },
-        runs),
+        perf::k_runs),
       &results);
   }
-  if (batch_updated_reuse != rows) {
-    perf::fail("raw batch updated (reuse) " +
-               std::to_string(batch_updated_reuse) + " of " +
-               std::to_string(rows) + " rows");
-  }
+  perf::expect_rows("raw batch update (reuse)", batch_updated_reuse, rows);
 
   std::size_t const delete_count = (rows + 1) / 2;  // ceiling, as the ORM side
   std::vector<SQLBIGINT> delete_ids(batch_size);
@@ -398,12 +420,7 @@ std::vector<perf::bench_result> run_raw_benchmarks(
     // A pass takes the even rows out, so they go back between passes, untimed:
     // timing the same request against an emptied table would report a speed
     // that pass never had.
-    perf::perf_clock::duration best = perf::perf_clock::duration::max();
-    for (int pass = 0; pass < runs; ++pass) {
-      if (pass > 0) {
-        write_even_rows(session, table, rows, batch_size);
-      }
-      auto const start = perf::perf_clock::now();
+    auto const delete_even = [&] {
       batch_deleted = 0;
       set_paramset(del, batch_size, "set paramset size");
       odbc_check(
@@ -427,17 +444,14 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           "execute paramset delete");
         batch_deleted += count;
       }
-      auto const elapsed = perf::perf_clock::now() - start;
-      if (elapsed < best) {
-        best = elapsed;
-      }
-    }
-    perf::report("delete (batch)", delete_count, best, &results);
+    };
+    perf::report("delete (batch)", delete_count,
+      perf::best_of_restored(
+        [&] { write_even_rows(session, table, rows, batch_size); }, delete_even,
+        perf::k_runs),
+      &results);
   }
-  if (batch_deleted != delete_count) {
-    perf::fail("raw batch deleted " + std::to_string(batch_deleted) + " of " +
-               std::to_string(delete_count) + " rows");
-  }
+  perf::expect_rows("raw batch delete", batch_deleted, delete_count);
 
   // The even rows go back, so the read cases below see the same table the
   // uniorm half read.
@@ -450,34 +464,7 @@ std::vector<perf::bench_result> run_raw_benchmarks(
   std::size_t block_rows = 0;
   {
     raw_statement query(session.dbc, select_all);
-    std::vector<SQLBIGINT> ids(fetch_size);
-    std::vector<char> names(fetch_size * 65);
-    std::vector<SQLINTEGER> scores(fetch_size);
-    std::vector<char> notes(fetch_size * 65);
-    std::vector<SQLLEN> id_inds(fetch_size);
-    std::vector<SQLLEN> name_inds(fetch_size);
-    std::vector<SQLLEN> score_inds(fetch_size);
-    std::vector<SQLLEN> note_inds(fetch_size);
-    SQLULEN rows_fetched = 0;
-
-    odbc_check(SQLSetStmtAttr(query.stmt, SQL_ATTR_ROW_ARRAY_SIZE,
-                 reinterpret_cast<SQLPOINTER>(fetch_size), 0),
-      SQL_HANDLE_STMT, query.stmt, "set row array size");
-    odbc_check(
-      SQLSetStmtAttr(query.stmt, SQL_ATTR_ROWS_FETCHED_PTR, &rows_fetched, 0),
-      SQL_HANDLE_STMT, query.stmt, "set rows fetched ptr");
-    odbc_check(SQLBindCol(query.stmt, 1, SQL_C_SBIGINT, ids.data(),
-                 sizeof(SQLBIGINT), id_inds.data()),
-      SQL_HANDLE_STMT, query.stmt, "bindcol 1");
-    odbc_check(
-      SQLBindCol(query.stmt, 2, SQL_C_CHAR, names.data(), 65, name_inds.data()),
-      SQL_HANDLE_STMT, query.stmt, "bindcol 2");
-    odbc_check(SQLBindCol(query.stmt, 3, SQL_C_SLONG, scores.data(),
-                 sizeof(SQLINTEGER), score_inds.data()),
-      SQL_HANDLE_STMT, query.stmt, "bindcol 3");
-    odbc_check(
-      SQLBindCol(query.stmt, 4, SQL_C_CHAR, notes.data(), 65, note_inds.data()),
-      SQL_HANDLE_STMT, query.stmt, "bindcol 4");
+    fetch_buffers buffers(fetch_size, query);
 
     perf::report("query entity all (fetch only)", rows,
       perf::best_of(
@@ -486,52 +473,22 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           block_rows = 0;
           SQLRETURN status = SQLFetch(query.stmt);
           while (status == SQL_SUCCESS || status == SQL_SUCCESS_WITH_INFO) {
-            block_rows += rows_fetched;
+            block_rows += buffers.rows_fetched;
             status = SQLFetch(query.stmt);
           }
         },
-        runs),
+        perf::k_runs),
       &results);
   }
-  if (block_rows != rows) {
-    perf::fail(
-      "raw block fetch returned " + std::to_string(block_rows) + " rows");
-  }
+  perf::expect_rows("raw block fetch", block_rows, rows);
 
   // The same blocks, with the entities assembled out of them -- the fair
   // lower bound for what the library's entity path is asked to produce.
   std::size_t assembled = 0;
   {
     raw_statement query(session.dbc, select_all);
-    std::vector<SQLBIGINT> ids(fetch_size);
-    std::vector<char> names(fetch_size * 65);
-    std::vector<SQLINTEGER> scores(fetch_size);
-    std::vector<char> notes(fetch_size * 65);
-    std::vector<SQLLEN> id_inds(fetch_size);
-    std::vector<SQLLEN> name_inds(fetch_size);
-    std::vector<SQLLEN> score_inds(fetch_size);
-    std::vector<SQLLEN> note_inds(fetch_size);
-    SQLULEN rows_fetched = 0;
+    fetch_buffers buffers(fetch_size, query);
     std::vector<Bench> entities;
-
-    odbc_check(SQLSetStmtAttr(query.stmt, SQL_ATTR_ROW_ARRAY_SIZE,
-                 reinterpret_cast<SQLPOINTER>(fetch_size), 0),
-      SQL_HANDLE_STMT, query.stmt, "set row array size");
-    odbc_check(
-      SQLSetStmtAttr(query.stmt, SQL_ATTR_ROWS_FETCHED_PTR, &rows_fetched, 0),
-      SQL_HANDLE_STMT, query.stmt, "set rows fetched ptr");
-    odbc_check(SQLBindCol(query.stmt, 1, SQL_C_SBIGINT, ids.data(),
-                 sizeof(SQLBIGINT), id_inds.data()),
-      SQL_HANDLE_STMT, query.stmt, "bindcol 1");
-    odbc_check(
-      SQLBindCol(query.stmt, 2, SQL_C_CHAR, names.data(), 65, name_inds.data()),
-      SQL_HANDLE_STMT, query.stmt, "bindcol 2");
-    odbc_check(SQLBindCol(query.stmt, 3, SQL_C_SLONG, scores.data(),
-                 sizeof(SQLINTEGER), score_inds.data()),
-      SQL_HANDLE_STMT, query.stmt, "bindcol 3");
-    odbc_check(
-      SQLBindCol(query.stmt, 4, SQL_C_CHAR, notes.data(), 65, note_inds.data()),
-      SQL_HANDLE_STMT, query.stmt, "bindcol 4");
 
     perf::report("query entity all() (direct bind)", rows,
       perf::best_of(
@@ -541,15 +498,15 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           entities.reserve(rows);
           SQLRETURN status = SQLFetch(query.stmt);
           while (status == SQL_SUCCESS || status == SQL_SUCCESS_WITH_INFO) {
-            for (SQLULEN slot = 0; slot < rows_fetched; ++slot) {
+            for (SQLULEN slot = 0; slot < buffers.rows_fetched; ++slot) {
               Bench row;
-              row.id = ids[slot];
-              row.name.assign(
-                &names[slot * 65], static_cast<std::size_t>(name_inds[slot]));
-              row.score = scores[slot];
-              if (note_inds[slot] != SQL_NULL_DATA) {
-                row.note = std::string(
-                  &notes[slot * 65], static_cast<std::size_t>(note_inds[slot]));
+              row.id = buffers.ids[slot];
+              row.name.assign(&buffers.names[slot * 65],
+                static_cast<std::size_t>(buffers.name_inds[slot]));
+              row.score = buffers.scores[slot];
+              if (buffers.note_inds[slot] != SQL_NULL_DATA) {
+                row.note = std::string(&buffers.notes[slot * 65],
+                  static_cast<std::size_t>(buffers.note_inds[slot]));
               }
               entities.push_back(std::move(row));
             }
@@ -557,12 +514,10 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           }
           assembled = entities.size();
         },
-        runs),
+        perf::k_runs),
       &results);
   }
-  if (assembled != rows) {
-    perf::fail("raw assemble returned " + std::to_string(assembled) + " rows");
-  }
+  perf::expect_rows("raw assemble", assembled, rows);
 
   // One row, the way one() asks for it.
   {
@@ -594,7 +549,7 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           odbc_check(SQLCloseCursor(query.stmt), SQL_HANDLE_STMT, query.stmt,
             "close cursor after raw one()");
         },
-        runs),
+        perf::k_runs),
       &results);
   }
   return results;

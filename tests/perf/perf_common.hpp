@@ -64,6 +64,18 @@ namespace perf {
 
 using perf_clock = std::chrono::steady_clock;
 
+// How many passes every case runs, the best of them being the number that is
+// reported. One value for the whole tree because the run prints "best of N"
+// over both halves, and a leg timing another number of passes is not comparable
+// with the leg beside it.
+inline constexpr int k_runs = 3;
+
+// How many rows one array carries: the row-array size the uniorm registries
+// are built with, and the chunk every native half stages. Both halves of a leg
+// move this many rows per call or the two numbers beside each other are not the
+// same work.
+inline constexpr std::size_t k_batch = 1000;
+
 // The one table all three legs create, drop and read. Unquoted, so each
 // server folds it the way it folds any name it is not handed in quotes.
 char const* table_name();
@@ -113,12 +125,38 @@ perf_clock::duration best_of(Setup&& setup, Fn&& fn, int runs) {
   return best;
 }
 
+// The same again, for the cases that cannot be run twice on the state their
+// first pass left behind -- and must not be restored before that first pass,
+// where the rows are still there and writing them back collides on the key.
+template <class Restore, class Fn>
+perf_clock::duration best_of_restored(Restore&& restore, Fn&& fn, int runs) {
+  perf_clock::duration best = perf_clock::duration::max();
+  for (int pass = 0; pass < runs; ++pass) {
+    if (pass > 0) {
+      restore();
+    }
+    auto start = perf_clock::now();
+    fn();
+    auto elapsed = perf_clock::now() - start;
+    if (elapsed < best) {
+      best = elapsed;
+    }
+  }
+  return best;
+}
+
 void print_comparison_table(std::vector<bench_result> const& orm_results,
   std::vector<bench_result> const& raw_results);
+
+// The banner one half of the run opens with, over the columns every half
+// prints: the uniorm numbers and the native numbers of one leg have to read as
+// one table.
+void begin_case_table(char const* banner);
 
 // The rows a case writes. A note is absent on every fourth one, so the
 // nullable path is walked by a quarter of the table's rows on every leg.
 std::vector<Bench> make_rows(std::size_t count);
+std::vector<Bench> make_even_rows(std::size_t count);
 std::vector<BenchConv> make_conv_rows(std::size_t count);
 
 // What this run's server and plugin spell differently.
@@ -147,6 +185,11 @@ std::size_t row_count();
 
 [[noreturn]] void fail(std::string const& context);
 
+// The guard every timed case ends with. A count short of the rows the case was
+// owed says which case, what it saw and what it asked for, in one spelling, so
+// a leg that silently wrote half its rows cannot be read as a throughput.
+void expect_rows(char const* what, std::size_t counted, std::size_t wanted);
+
 // The uniorm half, both registries included: writes, reads, and the
 // converter's field against the plain one. It leaves the table in place, so
 // a leg's native half can read what this wrote.
@@ -155,6 +198,13 @@ std::vector<bench_result> run_orm_benchmarks(
 
 // Drops what prepare_bench_table made. A leg's main calls this last.
 void drop_bench_table(std::string const& connect_string);
+
+// A leg's whole main: open this scheme's target, time the uniorm half, hand the
+// same face to the leg's native half, print the two beside each other and drop
+// the table. Three legs differ only in the scheme they name and the file that
+// holds their client-library calls.
+int run_leg(std::string const& scheme,
+  std::vector<bench_result> (*native_half)(leg_face const&, std::size_t));
 
 }  // namespace perf
 }  // namespace uniorm

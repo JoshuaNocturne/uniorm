@@ -25,8 +25,6 @@ using namespace uniorm;
 
 namespace {
 
-int const k_runs = 3;
-std::size_t const k_batch = 1000;
 // The width the table's two text columns were made with.
 std::size_t const k_column_width = 64;
 
@@ -477,6 +475,19 @@ void check_assembled(std::vector<Bench> const& entities) {
   }
 }
 
+// The four columns a read stages, defined onto its statement. Every read case
+// wants the same staging; only what it does with the rows differs.
+void define_columns(
+  native_statement& query, column_stages& fetched, std::string const& label) {
+  query.define_numbers(1, fetched.ids, ("define the " + label + " id").c_str());
+  query.define_text(
+    2, fetched.names, ("define the " + label + " name").c_str());
+  query.define_numbers(
+    3, fetched.scores, ("define the " + label + " score").c_str());
+  query.define_text(
+    4, fetched.notes, ("define the " + label + " note").c_str());
+}
+
 }  // namespace
 
 std::vector<perf::bench_result> run_raw_benchmarks(
@@ -485,15 +496,11 @@ std::vector<perf::bench_result> run_raw_benchmarks(
   std::string const table = perf::table_name();
   std::string const insert_sql =
     "INSERT INTO " + table + " (id, name, score, note) VALUES (:1, :2, :3, :4)";
-  std::printf("\n[raw oracle oci baseline]\n");
-  std::printf("%-34s %12s %14s\n", "benchmark", "time", "throughput");
+  perf::begin_case_table("[raw oracle oci baseline]");
 
   native_session session(face);
   std::vector<Bench> source = perf::make_rows(rows);
-  std::vector<Bench> even;
-  for (std::size_t index = 0; index < rows; index += 2) {
-    even.push_back(source[index]);
-  }
+  std::vector<Bench> even = perf::make_even_rows(rows);
 
   // One bind and one execute per row in one transaction: the calls the
   // plugin's own batch makes, with nothing layered above them.
@@ -516,23 +523,19 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           }
           session.commit("commit the raw insert");
         },
-        k_runs),
+        perf::k_runs),
       &results);
   }
-  if (inserted != rows) {
-    perf::fail("raw insert wrote " + std::to_string(inserted) + " of " +
-               std::to_string(rows) + " rows");
-  }
-  if (count_rows(session, table) != static_cast<std::int64_t>(rows)) {
-    perf::fail("the table does not hold the rows the raw insert wrote");
-  }
+  perf::expect_rows("raw insert", inserted, rows);
+  perf::expect_rows("raw insert counted by the server",
+    static_cast<std::size_t>(count_rows(session, table)), rows);
 
   // What a client written against this library would do instead: the rows of
   // a batch bound as arrays and run by one execute.
   bool const arrays_ok = array_dml_supported(session, table);
   if (arrays_ok) {
     native_statement ins(session, insert_sql);
-    column_stages params(k_batch);
+    column_stages params(perf::k_batch);
     std::size_t batched = 0;
     perf::report("insert (array rows)", rows,
       perf::best_of(
@@ -542,8 +545,8 @@ std::vector<perf::bench_result> run_raw_benchmarks(
         },
         [&] {
           batched = 0;
-          for (std::size_t first = 0; first < rows; first += k_batch) {
-            std::size_t const count = std::min(k_batch, rows - first);
+          for (std::size_t first = 0; first < rows; first += perf::k_batch) {
+            std::size_t const count = std::min(perf::k_batch, rows - first);
             for (std::size_t index = 0; index < count; ++index) {
               params.stage(index, source[first + index], 0, session);
             }
@@ -555,10 +558,7 @@ std::vector<perf::bench_result> run_raw_benchmarks(
         },
         1),
       &results);
-    if (batched != rows) {
-      perf::fail("the array insert wrote " + std::to_string(batched) + " of " +
-                 std::to_string(rows) + " rows");
-    }
+    perf::expect_rows("raw array insert", batched, rows);
   }
 
   std::size_t updated = 0;
@@ -580,25 +580,22 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           }
           session.commit("commit the raw update");
         },
-        k_runs),
+        perf::k_runs),
       &results);
   }
-  if (updated != rows) {
-    perf::fail("raw update reached " + std::to_string(updated) + " of " +
-               std::to_string(rows) + " rows");
-  }
+  perf::expect_rows("raw update", updated, rows);
 
   if (arrays_ok) {
     native_statement upd(
       session, "UPDATE " + table + " SET score = :1 WHERE id = :2");
-    column_stages params(k_batch);
+    column_stages params(perf::k_batch);
     std::size_t batch_updated = 0;
     perf::report("update (array rows)", rows,
       perf::best_of(
         [&] {
           batch_updated = 0;
-          for (std::size_t first = 0; first < rows; first += k_batch) {
-            std::size_t const count = std::min(k_batch, rows - first);
+          for (std::size_t first = 0; first < rows; first += perf::k_batch) {
+            std::size_t const count = std::min(perf::k_batch, rows - first);
             for (std::size_t index = 0; index < count; ++index) {
               params.stage(index, source[first + index], 1, session);
             }
@@ -612,10 +609,7 @@ std::vector<perf::bench_result> run_raw_benchmarks(
         },
         1),
       &results);
-    if (batch_updated != rows) {
-      perf::fail("the array update reached " + std::to_string(batch_updated) +
-                 " of " + std::to_string(rows) + " rows");
-    }
+    perf::expect_rows("raw array update", batch_updated, rows);
   }
 
   std::size_t const delete_count = even.size();
@@ -626,12 +620,7 @@ std::vector<perf::bench_result> run_raw_benchmarks(
     // A pass takes the even rows out, so they go back between passes, untimed:
     // timing the same request against an emptied table would report a speed
     // that pass never had.
-    perf::perf_clock::duration best = perf::perf_clock::duration::max();
-    for (int pass = 0; pass < k_runs; ++pass) {
-      if (pass > 0) {
-        write_rows(session, insert_sql, even);
-      }
-      auto const start = perf::perf_clock::now();
+    auto const delete_even = [&] {
       deleted = 0;
       for (auto const& entry : even) {
         del.clear_binds();
@@ -640,29 +629,27 @@ std::vector<perf::bench_result> run_raw_benchmarks(
         deleted += del.execute(1, "execute the row delete");
       }
       session.commit("commit the raw delete");
-      auto const elapsed = perf::perf_clock::now() - start;
-      if (elapsed < best) {
-        best = elapsed;
-      }
-    }
-    perf::report("delete (batch)", delete_count, best, &results);
+    };
+    perf::report("delete (batch)", delete_count,
+      perf::best_of_restored([&] { write_rows(session, insert_sql, even); },
+        delete_even, perf::k_runs),
+      &results);
   }
-  if (deleted != delete_count) {
-    perf::fail("raw delete removed " + std::to_string(deleted) + " of " +
-               std::to_string(delete_count) + " rows");
-  }
+  perf::expect_rows("raw delete", deleted, delete_count);
 
   write_rows(session, insert_sql, even);
   if (arrays_ok) {
     native_statement del(session, "DELETE FROM " + table + " WHERE id = :1");
-    column_stages params(k_batch);
+    column_stages params(perf::k_batch);
     std::size_t batch_deleted = 0;
     perf::report("delete (array rows)", delete_count,
       perf::best_of(
         [&] {
           batch_deleted = 0;
-          for (std::size_t first = 0; first < delete_count; first += k_batch) {
-            std::size_t const count = std::min(k_batch, delete_count - first);
+          for (std::size_t first = 0; first < delete_count;
+            first += perf::k_batch) {
+            std::size_t const count =
+              std::min(perf::k_batch, delete_count - first);
             for (std::size_t index = 0; index < count; ++index) {
               params.stage(index, even[first + index], 0, session);
             }
@@ -675,19 +662,15 @@ std::vector<perf::bench_result> run_raw_benchmarks(
         },
         1),
       &results);
-    if (batch_deleted != delete_count) {
-      perf::fail("the array delete removed " + std::to_string(batch_deleted) +
-                 " of " + std::to_string(delete_count) + " rows");
-    }
+    perf::expect_rows("raw array delete", batch_deleted, delete_count);
     // The rows that delete took out go back here, inside the same guard: an
     // array delete that never ran has left nothing to put back, and writing
     // them anyway would meet the ids that are already there.
     write_rows(session, insert_sql, even);
   }
 
-  if (count_rows(session, table) != static_cast<std::int64_t>(rows)) {
-    perf::fail("the table does not hold the rows the reads expect");
-  }
+  perf::expect_rows("table the raw reads expect",
+    static_cast<std::size_t>(count_rows(session, table)), rows);
 
   std::string const select_all = "SELECT id, name, score, note FROM " + table;
 
@@ -696,19 +679,16 @@ std::vector<perf::bench_result> run_raw_benchmarks(
   std::size_t block_total = 0;
   {
     native_statement query(session, select_all);
-    column_stages fetched(k_batch);
-    query.define_numbers(1, fetched.ids, "define the fetched id");
-    query.define_text(2, fetched.names, "define the fetched name");
-    query.define_numbers(3, fetched.scores, "define the fetched score");
-    query.define_text(4, fetched.notes, "define the fetched note");
-    query.set_prefetch(k_batch, "prefetch the fetched rows");
+    column_stages fetched(perf::k_batch);
+    define_columns(query, fetched, "fetched");
+    query.set_prefetch(perf::k_batch, "prefetch the fetched rows");
     perf::report("query entity all (fetch only)", rows,
       perf::best_of(
         [&] {
           query.execute(0, "open the raw block read");
           block_total = 0;
           for (;;) {
-            sword const status = query.fetch(k_batch);
+            sword const status = query.fetch(perf::k_batch);
             std::size_t const count = query.block_rows();
             if (status != OCI_SUCCESS && status != OCI_SUCCESS_WITH_INFO &&
                 status != OCI_NO_DATA) {
@@ -720,25 +700,19 @@ std::vector<perf::bench_result> run_raw_benchmarks(
             }
           }
         },
-        k_runs),
+        perf::k_runs),
       &results);
   }
-  if (block_total != rows) {
-    perf::fail("raw block fetch returned " + std::to_string(block_total) +
-               " of " + std::to_string(rows) + " rows");
-  }
+  perf::expect_rows("raw block fetch", block_total, rows);
 
   // The same blocks, with the entities assembled out of them -- the fair
   // lower bound for what the library's entity path is asked to produce.
   std::size_t assembled = 0;
   {
     native_statement query(session, select_all);
-    column_stages fetched(k_batch);
-    query.define_numbers(1, fetched.ids, "define the entity id");
-    query.define_text(2, fetched.names, "define the entity name");
-    query.define_numbers(3, fetched.scores, "define the entity score");
-    query.define_text(4, fetched.notes, "define the entity note");
-    query.set_prefetch(k_batch, "prefetch the entity rows");
+    column_stages fetched(perf::k_batch);
+    define_columns(query, fetched, "entity");
+    query.set_prefetch(perf::k_batch, "prefetch the entity rows");
     std::vector<Bench> entities;
     perf::report("query entity all() (direct bind)", rows,
       perf::best_of(
@@ -747,7 +721,7 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           entities.clear();
           entities.reserve(rows);
           for (;;) {
-            sword const status = query.fetch(k_batch);
+            sword const status = query.fetch(perf::k_batch);
             std::size_t const count = query.block_rows();
             if (status != OCI_SUCCESS && status != OCI_SUCCESS_WITH_INFO &&
                 status != OCI_NO_DATA) {
@@ -773,24 +747,18 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           }
           assembled = entities.size();
         },
-        k_runs),
+        perf::k_runs),
       &results);
     check_assembled(entities);
   }
-  if (assembled != rows) {
-    perf::fail("raw assemble returned " + std::to_string(assembled) + " of " +
-               std::to_string(rows) + " rows");
-  }
+  perf::expect_rows("raw assemble", assembled, rows);
 
   std::string const one_row = select_all + " OFFSET 0 ROWS FETCH NEXT 1 "
                                            "ROWS ONLY";
   {
     native_statement query(session, one_row);
     column_stages fetched(1);
-    query.define_numbers(1, fetched.ids, "define the single id");
-    query.define_text(2, fetched.names, "define the single name");
-    query.define_numbers(3, fetched.scores, "define the single score");
-    query.define_text(4, fetched.notes, "define the single note");
+    define_columns(query, fetched, "single");
     perf::report("query one() (direct bind)", 1,
       perf::best_of(
         [&] {
@@ -816,7 +784,7 @@ std::vector<perf::bench_result> run_raw_benchmarks(
                        std::to_string(row.id));
           }
         },
-        k_runs),
+        perf::k_runs),
       &results);
   }
 
@@ -832,12 +800,12 @@ std::vector<perf::bench_result> run_raw_benchmarks(
           if (status != OCI_SUCCESS && status != OCI_SUCCESS_WITH_INFO) {
             native_fail("fetch the count", session.error, status);
           }
-          if (number_to_integer(session.error, one.values[0]) !=
-              static_cast<std::int64_t>(rows)) {
-            perf::fail("raw count() answered a different table");
-          }
+          perf::expect_rows("raw count()",
+            static_cast<std::size_t>(
+              number_to_integer(session.error, one.values[0])),
+            rows);
         },
-        k_runs),
+        perf::k_runs),
       &results);
   }
   return results;

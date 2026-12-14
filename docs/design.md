@@ -2769,8 +2769,8 @@ commit/rollback/析构回滚（libpq 那一家另钉一条：提交撞上已中�
   腿，这七条因此每条腿都跑；后续按库加条件
   标签覆盖方言与类型怪癖；
 - **性能基准**（已实现，ctest 标签 `perf`，`tests/perf/`：共享的 harness
-  `perf_common.{hpp,cpp}` 装 uniorm 那一半，每条腿另有一个 main 与一个
-  原生基线文件）：
+  `perf_common.{hpp,cpp}` 装 uniorm 那一半，也装两半的衔接 `run_leg`，每条腿的
+  main 因此只指明自己的 scheme，另有一个原生基线文件）：
   连不上库时 SKIP；行数由 `UNIORM_PERF_ROWS` 指定（默认 10000）。
   覆盖批量 insert/update/delete 吞吐，以及三条查询物化路径的对比：实体直绑
   （`query<T>::all()`）、聚合投影（`db.query<Row>(sql)`，含带字符串与纯 POD

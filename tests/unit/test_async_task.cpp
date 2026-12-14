@@ -74,16 +74,14 @@ task<int> awaiting_one_task_twice(std::size_t& runs) {
 
 void test_making_a_task_runs_nothing() {
   std::size_t runs = 0;
-  hand_pump pump;
   {
     auto work = counted(runs, 5);
     CHECK(runs == 0);
-    CHECK(pump.queued() == 0);
   }
-  // Dropping an undriven task is legal and leaves nothing behind: no body, no
-  // queued closure.
+  // Dropping an undriven task is legal and leaves nothing behind: no body ran
+  // while it lived, and nothing is left to run once it is gone. A task names no
+  // executor until it is driven, so this shape reaches no pump at all.
   CHECK(runs == 0);
-  CHECK(pump.queued() == 0);
 }
 
 void test_block_parks_and_returns() {

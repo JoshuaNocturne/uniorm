@@ -1,9 +1,11 @@
 #include "check.hpp"
 
 #include <chrono>
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <uniorm/backend/backend.hpp>
@@ -49,6 +51,23 @@ void install_capturing_sink() {
 
 captured_record const* only_record() {
   return taken().size() == 1 ? &taken().front() : nullptr;
+}
+
+// The one warn record a case has to leave behind: which site wrote it, and
+// which phrases its message carries. A missing record fails once here rather
+// than reading off the end of an empty vector.
+void expect_single_warn(
+  std::string_view site, std::initializer_list<std::string_view> phrases) {
+  captured_record const* record = only_record();
+  CHECK(record != nullptr);
+  if (record == nullptr) {
+    return;
+  }
+  CHECK(record->level == log_level::warn);
+  CHECK(record->site == site);
+  for (auto const& phrase : phrases) {
+    CHECK(record->message.find(std::string(phrase)) != std::string::npos);
+  }
 }
 
 // Rolls every statement back and says so, which is the failure a dropped
@@ -171,15 +190,8 @@ void test_log_reports_a_reset_the_pool_gave_up_on() {
     // The lease is gone with manual mode still on it, and the reset that would
     // have cleared that is the failure the record is written about.
   }
-  captured_record const* record = only_record();
-  CHECK(record != nullptr);
-  if (record != nullptr) {
-    CHECK(record->level == log_level::warn);
-    CHECK(record->site == "core.pool");
-    CHECK(record->message.find("could not be reset") != std::string::npos);
-    CHECK(record->message.find("the server refused to roll back") !=
-          std::string::npos);
-  }
+  expect_single_warn(
+    "core.pool", { "could not be reset", "the server refused to roll back" });
   reset_logging();
 }
 
@@ -192,14 +204,7 @@ void test_log_reports_a_dropped_rollback() {
     // Leaving the transaction live is the point: its destructor is what has to
     // stay silent, and the record is what says why it may not be.
   }
-  captured_record const* record = only_record();
-  CHECK(record != nullptr);
-  if (record != nullptr) {
-    CHECK(record->level == log_level::warn);
-    CHECK(record->site == "core.transaction");
-    CHECK(record->message.find("the server refused to roll back") !=
-          std::string::npos);
-  }
+  expect_single_warn("core.transaction", { "the server refused to roll back" });
   reset_logging();
 }
 

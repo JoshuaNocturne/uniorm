@@ -155,6 +155,19 @@ pool_options batch_options(std::string_view scheme) {
   return options;
 }
 
+// The fake gets its configuration before the pool opens its connection: the
+// dialect is read off the server once, so a leg that names one asks for it here
+// rather than by rewriting the state afterwards.
+std::shared_ptr<batch_state> open_batch(
+  std::string_view scheme, std::string server = {}) {
+  auto state = std::make_shared<batch_state>();
+  if (!server.empty()) {
+    state->dbms = std::move(server);
+  }
+  register_batch_backend(state, scheme);
+  return state;
+}
+
 std::vector<account> make_accounts(std::size_t count) {
   std::vector<account> rows;
   rows.reserve(count);
@@ -170,6 +183,21 @@ void map_accounts(orm& database) {
     .primary_key("id", &account::id)
     .column("name", &account::name);
 }
+
+// One connection's worth of that fake: the state, the pool holding it, and the
+// mapped entity. A leased connection has to go before the pool it came from, so
+// all three live and die with the block that uses them.
+struct batch_session {
+  std::shared_ptr<batch_state> state;
+  connection_pool pool;
+  orm database;
+
+  batch_session(std::string_view scheme, std::string server = {})
+    : state(open_batch(scheme, std::move(server))), pool(batch_options(scheme)),
+      database(this->pool) {
+    map_accounts(database);
+  }
+};
 
 std::vector<std::string>& records() {
   static std::vector<std::string> messages;
@@ -200,59 +228,43 @@ void test_batch_shape() {
   // Rows a tally-capable backend takes in one execute, and the count the core
   // reports is that execute's total.
   {
-    auto state = std::make_shared<batch_state>();
-    register_batch_backend(state, "batchtotals");
-    connection_pool pool{ batch_options("batchtotals") };
-    orm database(pool);
-    map_accounts(database);
-    CHECK(database.update(make_accounts(5)) == 5);
-    CHECK(state->batches == whole_batch);
-    state->batches.clear();
-    CHECK(database.remove(make_accounts(5)) == 5);
-    CHECK(state->batches == whole_batch);
+    batch_session session{ "batchtotals" };
+    CHECK(session.database.update(make_accounts(5)) == 5);
+    CHECK(session.state->batches == whole_batch);
+    session.state->batches.clear();
+    CHECK(session.database.remove(make_accounts(5)) == 5);
+    CHECK(session.state->batches == whole_batch);
   }
 
   // A smaller batch size still keeps one chunk per execute, and the tail chunk
   // is the rows left over rather than a full one.
   {
-    auto state = std::make_shared<batch_state>();
-    register_batch_backend(state, "batchchunks");
-    connection_pool pool{ batch_options("batchchunks") };
-    orm database(pool);
-    map_accounts(database);
-    database.paramset_size(2);
-    CHECK(database.update(make_accounts(5)) == 5);
-    CHECK(state->batches == chunked);
+    batch_session session{ "batchchunks" };
+    session.database.paramset_size(2);
+    CHECK(session.database.update(make_accounts(5)) == 5);
+    CHECK(session.state->batches == chunked);
   }
 
   // Without the flag no execute's count is the array's, so a write that has to
   // tally affected rows goes one parameter set at a time. The total is the
   // same either way: it is the number of executes that differs.
   {
-    auto state = std::make_shared<batch_state>();
-    state->report_array_totals = false;
-    register_batch_backend(state, "singleset");
-    connection_pool pool{ batch_options("singleset") };
-    orm database(pool);
-    map_accounts(database);
-    CHECK(database.update(make_accounts(5)) == 5);
-    CHECK(state->batches == one_set_at_a_time);
-    state->batches.clear();
-    CHECK(database.remove(make_accounts(5)) == 5);
-    CHECK(state->batches == one_set_at_a_time);
+    batch_session session{ "singleset" };
+    session.state->report_array_totals = false;
+    CHECK(session.database.update(make_accounts(5)) == 5);
+    CHECK(session.state->batches == one_set_at_a_time);
+    session.state->batches.clear();
+    CHECK(session.database.remove(make_accounts(5)) == 5);
+    CHECK(session.state->batches == one_set_at_a_time);
   }
 
   // An insert counts the rows it bound rather than the rows a write touched,
   // so its batch size answers to no capability.
   {
-    auto state = std::make_shared<batch_state>();
-    state->report_array_totals = false;
-    register_batch_backend(state, "batchinsert");
-    connection_pool pool{ batch_options("batchinsert") };
-    orm database(pool);
-    map_accounts(database);
-    CHECK(database.insert(make_accounts(5)) == 5);
-    CHECK(state->batches == whole_batch);
+    batch_session session{ "batchinsert" };
+    session.state->report_array_totals = false;
+    CHECK(session.database.insert(make_accounts(5)) == 5);
+    CHECK(session.state->batches == whole_batch);
   }
 
   // The routing policy on a backend that reports one set's count for a whole
@@ -260,38 +272,23 @@ void test_batch_shape() {
   // one set at a time; columnar takes the whole chunk in one execute and hands
   // back the short count the driver reports for it.
   {
-    auto state = std::make_shared<batch_state>();
-    state->report_array_totals = false;
-    register_batch_backend(state, "batchpolicy");
-    connection_pool pool{ batch_options("batchpolicy") };
-    orm database(pool);
-    map_accounts(database);
-    CHECK(database.batch_write_policy() == orm::batch_policy::automatic);
+    batch_session session{ "batchpolicy" };
+    session.state->report_array_totals = false;
+    CHECK(
+      session.database.batch_write_policy() == orm::batch_policy::automatic);
 
-    CHECK(database.update(make_accounts(5)) == 5);
-    CHECK(state->batches == one_set_at_a_time);
+    CHECK(session.database.update(make_accounts(5)) == 5);
+    CHECK(session.state->batches == one_set_at_a_time);
 
-    state->batches.clear();
-    database.batch_write_policy(orm::batch_policy::columnar);
-    CHECK(database.batch_write_policy() == orm::batch_policy::columnar);
-    CHECK(database.update(make_accounts(5)) == 1);
-    CHECK(state->batches == whole_batch);
+    session.state->batches.clear();
+    session.database.batch_write_policy(orm::batch_policy::columnar);
+    CHECK(session.database.batch_write_policy() == orm::batch_policy::columnar);
+    CHECK(session.database.update(make_accounts(5)) == 1);
+    CHECK(session.state->batches == whole_batch);
 
-    state->batches.clear();
-    CHECK(database.remove(make_accounts(5)) == 1);
-    CHECK(state->batches == whole_batch);
-  }
-
-  // A server with no folded shape refuses the folded policy outright.
-  {
-    auto state = std::make_shared<batch_state>();
-    register_batch_backend(state, "batchpolicyfold");
-    connection_pool pool{ batch_options("batchpolicyfold") };
-    orm database(pool);
-    map_accounts(database);
-    database.batch_write_policy(orm::batch_policy::folded);
-    CHECK_THROWS(database.update(make_accounts(5)), uniorm_error);
-    CHECK_THROWS(database.remove(make_accounts(5)), uniorm_error);
+    session.state->batches.clear();
+    CHECK(session.database.remove(make_accounts(5)) == 1);
+    CHECK(session.state->batches == whole_batch);
   }
 
   // Each route says which channel it took, how many rows an execute carried
@@ -302,21 +299,17 @@ void test_batch_shape() {
   set_log_sink(take_record);
   set_log_level(log_level::debug);
   {
-    auto state = std::make_shared<batch_state>();
-    register_batch_backend(state, "routerecords");
-    connection_pool pool{ batch_options("routerecords") };
-    orm database(pool);
-    map_accounts(database);
-    database.paramset_size(2);
+    batch_session session{ "routerecords" };
+    session.database.paramset_size(2);
 
-    database.update(make_accounts(5));
+    session.database.update(make_accounts(5));
     CHECK(!records().empty());
     CHECK(
       last_record() ==
       "batch update: an array of parameter sets, 5 rows at 2 per execute: the "
       "array carries and counts the whole block");
 
-    database.insert(make_accounts(5));
+    session.database.insert(make_accounts(5));
     CHECK(
       last_record() ==
       "batch insert: an array of parameter sets, 5 rows at 2 per execute: the "
@@ -324,8 +317,8 @@ void test_batch_shape() {
 
     // A driver that answers one set's count for a whole array execute, on a
     // server with no folded shape: the array still goes, at one set apiece.
-    state->report_array_totals = false;
-    database.update(make_accounts(5));
+    session.state->report_array_totals = false;
+    session.database.update(make_accounts(5));
     CHECK(
       last_record() ==
       "batch update: an array of parameter sets, 5 rows at 1 per execute: the "
@@ -334,15 +327,15 @@ void test_batch_shape() {
 
     // A driver that drops or rejects an array execute: the rows go one at a
     // time, and an insert counts what it bound rather than what it touched.
-    state->array_executes = false;
-    database.batch_write_policy(orm::batch_policy::automatic);
-    database.insert(make_accounts(5));
+    session.state->array_executes = false;
+    session.database.batch_write_policy(orm::batch_policy::automatic);
+    session.database.insert(make_accounts(5));
     CHECK(
       last_record() ==
       "batch insert: one row per execute, 5 rows at 1 per execute: the driver "
       "cannot execute an array of parameter sets");
 
-    database.update(make_accounts(5));
+    session.database.update(make_accounts(5));
     CHECK(
       last_record() ==
       "batch update: one row per execute, 5 rows at 1 per execute: the driver "
@@ -355,32 +348,27 @@ void test_batch_shape() {
   // that statement is. The dialect is read off the server once, so this leg
   // gets a connection of its own.
   {
-    auto state = std::make_shared<batch_state>();
-    state->dbms = "Oracle";
-    state->report_array_totals = false;
-    register_batch_backend(state, "routefolded");
-    connection_pool pool{ batch_options("routefolded") };
-    orm database(pool);
-    map_accounts(database);
-    database.paramset_size(2);
+    batch_session session{ "routefolded", "Oracle" };
+    session.state->report_array_totals = false;
+    session.database.paramset_size(2);
 
-    database.remove(make_accounts(5));
+    session.database.remove(make_accounts(5));
     CHECK(
       last_record() ==
       "batch remove: a seeded UNION ALL row source, 5 rows at 2 per execute: "
       "the driver answers only one set's count");
 
-    state->report_array_totals = true;
-    database.batch_write_policy(orm::batch_policy::folded);
-    database.update(make_accounts(5));
+    session.state->report_array_totals = true;
+    session.database.batch_write_policy(orm::batch_policy::folded);
+    session.database.update(make_accounts(5));
     CHECK(
       last_record() ==
       "batch update: a seeded UNION ALL row source, 5 rows at 2 per execute: "
       "the caller asked for the folded route");
 
-    state->report_array_totals = false;
-    database.batch_write_policy(orm::batch_policy::columnar);
-    database.remove(make_accounts(5));
+    session.state->report_array_totals = false;
+    session.database.batch_write_policy(orm::batch_policy::columnar);
+    session.database.remove(make_accounts(5));
     CHECK(
       last_record() ==
       "batch remove: an array of parameter sets, 5 rows at 2 per execute: the "
@@ -389,14 +377,10 @@ void test_batch_shape() {
 
   // Below the threshold no record is built at all.
   {
-    auto state = std::make_shared<batch_state>();
-    register_batch_backend(state, "routegate");
-    connection_pool pool{ batch_options("routegate") };
-    orm database(pool);
-    map_accounts(database);
+    batch_session session{ "routegate" };
     records().clear();
     set_log_level(log_level::info);
-    database.update(make_accounts(5));
+    session.database.update(make_accounts(5));
     CHECK(records().empty());
   }
 

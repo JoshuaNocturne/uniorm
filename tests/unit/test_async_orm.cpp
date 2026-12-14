@@ -811,9 +811,18 @@ void test_a_drive_on_another_thread_cannot_cross_the_fallback_rollback() {
     leaving.reset();  // the handle's destructor is this thread's work
   });
 
-  while (!fixture.state->rollback_started.load(std::memory_order_acquire)) {
-    std::this_thread::yield();
+  // Bounded: a build where the roll back never starts has to fail this case,
+  // not hang the leg that runs it.
+  bool roll_back_started = false;
+  for (std::size_t attempt = 0; attempt < 2000 && !roll_back_started;
+    ++attempt) {
+    roll_back_started =
+      fixture.state->rollback_started.load(std::memory_order_acquire);
+    if (!roll_back_started) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
   }
+  CHECK(roll_back_started);
   CHECK(session.execute_update("UPDATE crossed").block() == 1);
   destructor_thread.join();
 
@@ -822,8 +831,9 @@ void test_a_drive_on_another_thread_cannot_cross_the_fallback_rollback() {
 
 // A callback runs inside the operation it answers, while that operation still
 // holds the session's turn. Closing a transaction handle from there makes
-// ~transaction's fallback wait_idle() re-entrant: the only turn in flight is
-// the one this thread is inside, so it returns rather than waiting for itself.
+// ~transaction's run_while_quiet() take its re-entrant branch: the only turn in
+// flight is the one this thread is inside, so the roll back runs on the spot
+// rather than waiting for itself.
 void test_a_callback_may_close_a_transaction_on_the_same_session() {
   async_fixture fixture;
   async::orm session(fixture.pool);
@@ -886,7 +896,6 @@ void test_an_undriven_task_may_outlive_its_session() {
     async::orm session(fixture.pool);
     same_thread run;
     session.run_on(run);
-    fixture.state->log.clear();
     return session.execute_update("UPDATE never driven");
   }();
   CHECK_THROWS(orphan.block(), uniorm::uniorm_error);

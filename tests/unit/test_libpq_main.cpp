@@ -53,11 +53,5 @@ int main() {
   test_libpq_statement_binds_nothing_before_a_prepare();
   test_libpq_statement_refuses_a_column_before_a_result();
 
-  int failures = uniorm::test::failure_count();
-  if (failures == 0) {
-    std::printf("all tests passed\n");
-    return 0;
-  }
-  std::printf("%d test(s) failed\n", failures);
-  return 1;
+  return uniorm::test::report();
 }

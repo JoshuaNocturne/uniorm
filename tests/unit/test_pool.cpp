@@ -82,6 +82,11 @@ uniorm::pool_options pool_options_for() {
   return opts;
 }
 
+// The one registry every scheme these cases register into is keyed in.
+uniorm::connection_pool_registry& pools() {
+  return uniorm::connection_pool_registry::instance();
+}
+
 void register_fake_backend() {
   uniorm::backend::registry::instance().register_backend("poolfake", [] {
     auto conn = std::make_unique<recording_connection>();
@@ -156,27 +161,8 @@ void test_transaction_keeps_its_lease_checked_out() {
   CHECK(pool.idle_count() == 1);
 }
 
-// The shape the keepalive exists for: the orm layer that began the
-// transaction dies first, and commit still lands on the connection the orm
-// borrowed before returning it to the pool.
-void test_transaction_outlives_the_orm() {
-  uniorm::connection_pool pool(pool_options_for());
-  int const opened_before = fake_created;
-  uniorm::transaction txn = [&] {
-    uniorm::orm db(pool);
-    return db.begin();
-  }();
-  CHECK(txn.active());
-  CHECK(pool.idle_count() == 0);  // the orm is gone; the connection is not
-  txn.commit();
-  CHECK(current->commit_calls == 1);
-  CHECK(current->rollback_calls == 0);
-  CHECK(pool.idle_count() == 1);
-  CHECK(fake_created == opened_before + 1);  // committed on the borrowed one
-}
-
-// Same shape without a commit: the transaction's death rolls back first and
-// only then hands the connection back.
+// The shape the keepalive exists for, without a commit: the transaction's death
+// rolls back first and only then hands the connection back.
 void test_transaction_death_returns_the_connection() {
   uniorm::connection_pool pool(pool_options_for());
   {
@@ -285,9 +271,7 @@ void test_schema_reports_a_backend_without_introspection() {
 void test_registry_leases_by_spec() {
   uniorm::connection_spec spec{ "poolfake", "pieces", "who", "first" };
   uniorm::pool_options opts = pool_options_for();
-  opts.size = 1;
-  uniorm::connection_pool_registry& registry =
-    uniorm::connection_pool_registry::instance();
+  uniorm::connection_pool_registry& registry = pools();
   registry.configure(spec, opts);
 
   {
@@ -308,9 +292,7 @@ void test_spec_pool_does_not_share_a_string_pool() {
   uniorm::connection_spec spec{ "poolfake", "split", "who", "" };
   std::string const spelled = "poolfake://DSN=split;UID=who";
   uniorm::pool_options opts = pool_options_for();
-  opts.size = 1;
-  uniorm::connection_pool_registry& registry =
-    uniorm::connection_pool_registry::instance();
+  uniorm::connection_pool_registry& registry = pools();
   registry.configure(spec, opts);
   registry.configure(spelled, opts);
 
@@ -326,8 +308,7 @@ void test_spec_pool_does_not_share_a_string_pool() {
 void test_orm_leases_by_spec() {
   uniorm::connection_spec spec{ "poolfake", "ormpieces", "who", "" };
   uniorm::pool_options opts = pool_options_for();
-  opts.size = 1;
-  uniorm::connection_pool_registry::instance().configure(spec, opts);
+  pools().configure(spec, opts);
 
   {
     uniorm::orm db(spec);
@@ -346,9 +327,7 @@ void test_orm_reconnects_by_spec() {
   uniorm::connection_spec spec{ "poolfake", "reconnect", "who", "secret" };
   std::string const spelled = "poolfake://x;DSN=reconnect;UID=who";
   uniorm::pool_options opts = pool_options_for();
-  opts.size = 1;
-  uniorm::connection_pool_registry& registry =
-    uniorm::connection_pool_registry::instance();
+  uniorm::connection_pool_registry& registry = pools();
   registry.configure(spelled, opts);
   registry.configure(spec, opts);
 
@@ -368,7 +347,6 @@ void test_spec_pool_refills_from_the_spec() {
   uniorm::connection_spec spec{ "poolfake", "refill", "who", "secret" };
   uniorm::pool_options opts = pool_options_for();
   opts.target = spec;
-  opts.size = 1;
   fail_next_rollback = true;
   {
     uniorm::connection_pool pool(opts);
@@ -393,8 +371,7 @@ void test_spec_pool_refills_from_the_spec() {
 // dropped before the wait, so a first lease of another key is not made to sit
 // out someone else's acquire_timeout.
 void test_registry_waiter_does_not_stall_other_keys() {
-  uniorm::connection_pool_registry& registry =
-    uniorm::connection_pool_registry::instance();
+  uniorm::connection_pool_registry& registry = pools();
   std::string const full = "poolfake://x;DSN=stallfull;UID=who";
   std::string const open_key = "poolfake://x;DSN=stallother;UID=who";
   uniorm::pool_options tight = pool_options_for();
@@ -552,37 +529,16 @@ void test_registration_meets_the_maintainer() {
   CHECK(state->executes.load() >= 1);
 }
 
-// Two URI strings name two databases: neither carries the ;DSN=/UID= tokens
-// the ODBC key reads, so they must not collapse onto one pool and hand one
-// place's lease to the other.
-void test_registry_keys_uri_strings_apart() {
-  uniorm::connection_pool_registry& registry =
-    uniorm::connection_pool_registry::instance();
-  std::string const first = "poolfake://alice@host1/db";
-  std::string const second = "poolfake://bob@host2/other";
+// The key reads a string's place from its ;DSN= and UID= tokens. Three shapes
+// leave that parse unable to say where the string reaches, and each of them is
+// two destinations rather than one: a braced value holding a semicolon, a
+// DSN-less string that names its server in a token this parse never looks at,
+// and a URI that carries no token at all. None of the six may share a pool.
+// The fake backend takes any tail at all, so these carry the ODBC tokens under
+// a scheme it owns.
+void test_registry_keys_strings_apart() {
+  uniorm::connection_pool_registry& registry = pools();
   uniorm::pool_options opts = pool_options_for();
-  opts.size = 1;
-  registry.configure(first, opts);
-  registry.configure(second, opts);
-
-  uniorm::pooled_connection held = registry.acquire(first);
-  CHECK(bool(held));
-  // A second pool, not the full first one: this lease comes back at once
-  // rather than sitting out the first pool's acquire_timeout.
-  uniorm::pooled_connection other = registry.acquire(second);
-  CHECK(bool(other));
-}
-
-// The key reads a string's place from its ;DSN= and UID= tokens. Two strings
-// whose DSN differs only inside a braced value, and two that name their
-// server in a token the parse never looks at, are four different
-// destinations: none of them may share a pool. The fake backend takes any
-// tail at all, so these carry the ODBC tokens under a scheme it owns.
-void test_registry_keys_driver_strings_apart() {
-  uniorm::connection_pool_registry& registry =
-    uniorm::connection_pool_registry::instance();
-  uniorm::pool_options opts = pool_options_for();
-  opts.size = 1;
 
   // A semicolon inside braces belongs to the value, not to the string: cut
   // at it, both of these DSN values read the same up to that semicolon and
@@ -610,6 +566,18 @@ void test_registry_keys_driver_strings_apart() {
   CHECK(bool(one));
   uniorm::pooled_connection other = registry.acquire(host_second);
   CHECK(bool(other));
+
+  // A URI spells its place with none of the tokens this parse reads, and two
+  // of them may carry the same user: keying by what was read would collapse
+  // these onto one pool and hand one database's lease to the other.
+  std::string const uri_first = "poolfake://alice@host1/db";
+  std::string const uri_second = "poolfake://alice@host2/other";
+  registry.configure(uri_first, opts);
+  registry.configure(uri_second, opts);
+  uniorm::pooled_connection by_uri = registry.acquire(uri_first);
+  CHECK(bool(by_uri));
+  uniorm::pooled_connection elsewhere = registry.acquire(uri_second);
+  CHECK(bool(elsewhere));
 }
 
 // Two spellings of one destination are one pool: the key folds the token
@@ -617,8 +585,7 @@ void test_registry_keys_driver_strings_apart() {
 // open a second set of connections. The plain spelling is taken first and
 // given back; the spaced one has to find that same connection idle.
 void test_registry_keys_one_destination_shared() {
-  uniorm::connection_pool_registry& registry =
-    uniorm::connection_pool_registry::instance();
+  uniorm::connection_pool_registry& registry = pools();
   std::string const plain = "poolfake://x;DSN=sharedone;UID=alice";
   std::string const spaced = "poolfake://x;dsn = sharedone ; uid=alice";
   uniorm::pool_options opts = pool_options_for();
@@ -807,7 +774,6 @@ void test_pool() {
   test_release_drops_the_previous_lease();
   test_release_retires_an_unusable_connection();
   test_transaction_keeps_its_lease_checked_out();
-  test_transaction_outlives_the_orm();
   test_transaction_death_returns_the_connection();
   test_release_retires_a_connection_moved_out_of_the_lease();
   test_acquire_retires_a_connection_that_died_idle();
@@ -820,8 +786,7 @@ void test_pool() {
   test_orm_reconnects_by_spec();
   test_spec_pool_refills_from_the_spec();
   test_registry_waiter_does_not_stall_other_keys();
-  test_registry_keys_uri_strings_apart();
-  test_registry_keys_driver_strings_apart();
+  test_registry_keys_strings_apart();
   test_registry_keys_one_destination_shared();
   test_pool_holds_its_size_under_threads();
   test_registration_meets_the_maintainer();

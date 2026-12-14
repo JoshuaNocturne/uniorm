@@ -31,11 +31,5 @@ int main() {
   test_oracle_oci_error_is_backend_error();
   test_oracle_oci_error_reports_a_tolerated_code();
 
-  int failures = uniorm::test::failure_count();
-  if (failures == 0) {
-    std::printf("all tests passed\n");
-    return 0;
-  }
-  std::printf("%d test(s) failed\n", failures);
-  return 1;
+  return uniorm::test::report();
 }

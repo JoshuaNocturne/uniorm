@@ -356,10 +356,6 @@ struct fold_session {
   }
 };
 
-std::vector<account> accounts(std::initializer_list<account> rows) {
-  return std::vector<account>(rows);
-}
-
 std::vector<wide_account> wide_rows(std::size_t count) {
   std::vector<wide_account> rows;
   rows.reserve(count);
@@ -713,19 +709,6 @@ void test_fold_batch() {
     CHECK(folded_sets(session.state->executes[2].text) == 1);
   }
 
-  // What the fold leaves alone: an array that both counts the whole block and
-  // sends it once is the cheaper route, so a known family does not displace it.
-  {
-    fold_session session{ "foldkept" };
-    session.state->server = "PostgreSQL";
-    session.state->array_rowcount_totals = true;
-    CHECK(session.database.update(two_rows) == session.state->report);
-    CHECK(session.state->executes.size() == 1);
-    CHECK(session.state->executes.front().array_sets == 2);
-    CHECK(session.state->executes.front().text.find("UNION ALL") ==
-          std::string::npos);
-  }
-
   // An array that counts honestly but costs a round trip per set is the case
   // the fold exists for: one statement per chunk instead.
   {
@@ -1044,6 +1027,11 @@ void test_fold_batch() {
       session.database.batch_write_policy() == orm::batch_policy::automatic);
 
     CHECK(session.database.update(two_rows) == session.state->report);
+    // Nothing was folded, and the array still went as one execute carrying both
+    // sets: an array that counts the whole block and sends it at once is the
+    // cheaper route, so a known family does not displace it.
+    CHECK(session.state->executes.size() == 1);
+    CHECK(session.state->executes.front().array_sets == 2);
     CHECK(folded_sets(session.state->executes.front().text) == 0);
 
     session.state->executes.clear();

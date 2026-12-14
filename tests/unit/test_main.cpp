@@ -33,58 +33,32 @@ int main() {
   // A crash must not lose which test was running: nothing sits buffered.
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("Starting unit tests...\n");
-  std::printf("Running test_pfr...\n");
-  test_pfr();
-  std::printf("Running test_row...\n");
-  test_row();
-  std::printf("Running test_decimal...\n");
-  test_decimal();
-  std::printf("Running test_params...\n");
-  test_params();
-  std::printf("Running test_converter...\n");
-  test_converter();
-  std::printf("Running test_expression...\n");
-  test_expression();
-  std::printf("Running test_registry...\n");
-  test_registry();
-  std::printf("Running test_orm_crud_helpers...\n");
-  test_orm_crud_helpers();
-  std::printf("Running test_batch_shape...\n");
-  test_batch_shape();
-  std::printf("Running test_fold_batch...\n");
-  test_fold_batch();
-  std::printf("Running test_array_probe...\n");
-  test_array_probe();
-  std::printf("Running test_orm_validate...\n");
-  test_orm_validate();
-  std::printf("Running test_identifier_resolution...\n");
-  test_identifier_resolution();
-  std::printf("Running test_binding_order...\n");
-  test_binding_order();
-  std::printf("Running test_result_set_may_outlive_its_connection...\n");
-  test_result_set_may_outlive_its_connection();
-  std::printf("Running test_backend_registry...\n");
-  test_backend_registry();
-  std::printf("Running test_pool...\n");
-  test_pool();
-  std::printf("Running test_log...\n");
-  test_log();
-  std::printf("Running test_async_task...\n");
-  test_async_task();
-  std::printf("Running test_async_orm...\n");
-  test_async_orm();
+  RUN(test_pfr);
+  RUN(test_row);
+  RUN(test_decimal);
+  RUN(test_params);
+  RUN(test_converter);
+  RUN(test_expression);
+  RUN(test_registry);
+  RUN(test_orm_crud_helpers);
+  RUN(test_batch_shape);
+  RUN(test_fold_batch);
+  RUN(test_array_probe);
+  RUN(test_orm_validate);
+  RUN(test_identifier_resolution);
+  RUN(test_binding_order);
+  RUN(test_result_set_may_outlive_its_connection);
+  RUN(test_backend_registry);
+  RUN(test_pool);
+  RUN(test_log);
+  RUN(test_async_task);
+  RUN(test_async_orm);
 #ifdef UNIORM_TEST_GEN
-  test_gen_config();
-  test_gen_ddl();
-  test_gen_output();
-  test_gen_reader();
+  RUN(test_gen_config);
+  RUN(test_gen_ddl);
+  RUN(test_gen_output);
+  RUN(test_gen_reader);
 #endif
 
-  int failures = uniorm::test::failure_count();
-  if (failures == 0) {
-    std::printf("all tests passed\n");
-    return 0;
-  }
-  std::printf("%d test(s) failed\n", failures);
-  return 1;
+  return uniorm::test::report();
 }

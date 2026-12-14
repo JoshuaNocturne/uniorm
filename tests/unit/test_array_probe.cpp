@@ -335,26 +335,20 @@ void test_array_probe() {
     CHECK(result.remove == probe_outcome::fail);
   }
 
-  // A scratch DDL failure is inconclusive for every op, whether the cause is a
-  // lost connection (08) or a missing privilege (42000) -- neither is an op
-  // failing to execute.
+  // A scratch DDL failure is inconclusive for every op, whichever class of
+  // failure caused it -- a lost connection (08) and a missing privilege (42000)
+  // are both an op that never got to execute rather than one that failed.
   {
-    auto model = std::make_shared<probe_model>();
-    model->create_error_state = "08S01";
-    probe_connection conn(model);
-    auto result = detail::probe_array_dml(conn);
-    CHECK(result.insert == probe_outcome::inconclusive);
-    CHECK(result.update == probe_outcome::inconclusive);
-    CHECK(result.remove == probe_outcome::inconclusive);
-  }
-  {
-    auto model = std::make_shared<probe_model>();
-    model->create_error_state = "42000";
-    probe_connection conn(model);
-    auto result = detail::probe_array_dml(conn);
-    CHECK(result.insert == probe_outcome::inconclusive);
-    CHECK(result.update == probe_outcome::inconclusive);
-    CHECK(result.remove == probe_outcome::inconclusive);
+    std::vector<std::string> const ddl_failures{ "08S01", "42000" };
+    for (auto const& sqlstate : ddl_failures) {
+      auto model = std::make_shared<probe_model>();
+      model->create_error_state = sqlstate;
+      probe_connection conn(model);
+      auto result = detail::probe_array_dml(conn);
+      CHECK(result.insert == probe_outcome::inconclusive);
+      CHECK(result.update == probe_outcome::inconclusive);
+      CHECK(result.remove == probe_outcome::inconclusive);
+    }
   }
 
   // An N-set UPDATE that reports one set's count tallies short: the rows all

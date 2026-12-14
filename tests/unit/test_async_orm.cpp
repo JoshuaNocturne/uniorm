@@ -52,6 +52,40 @@ struct async_state {
   std::vector<column_info> result_columns;
   result_rows rows;
   bool fail_next_execute = false;
+  // Armed only by the case that watches two threads at one connection: driver
+  // calls then report through atomics and leave the vectors alone, so the
+  // fake itself never races while the real subject does.
+  std::atomic<bool> watch_concurrency{ false };
+  std::atomic<bool> driver_busy{ false };
+  std::atomic<bool> overlap_seen{ false };
+  std::atomic<bool> rollback_started{ false };
+  std::chrono::milliseconds rollback_hold{ 0 };
+};
+
+// Marks the connection occupied for the length of one driver call, so a second
+// thread reaching the same driver is visible instead of silently interleaved.
+// Disarmed, it costs one relaxed load and changes nothing the other cases see.
+struct driver_call {
+  async_state& state;
+  bool watching = false;
+
+  explicit driver_call(async_state& owner)
+    : state(owner),
+      watching(owner.watch_concurrency.load(std::memory_order_relaxed)) {
+    if (watching &&
+        state.driver_busy.exchange(true, std::memory_order_acq_rel)) {
+      state.overlap_seen.store(true, std::memory_order_release);
+    }
+  }
+
+  ~driver_call() {
+    if (watching) {
+      state.driver_busy.store(false, std::memory_order_release);
+    }
+  }
+
+  driver_call(driver_call const&) = delete;
+  driver_call& operator=(driver_call const&) = delete;
 };
 
 class async_statement : public backend::statement_iface {
@@ -68,8 +102,11 @@ public:
       state_->fail_next_execute = false;
       throw std::runtime_error("injected execute failure");
     }
-    state_->executed.push_back(sql_);
-    state_->log.push_back(sql_);
+    driver_call driver(*state_);
+    if (!driver.watching) {
+      state_->executed.push_back(sql_);
+      state_->log.push_back(sql_);
+    }
     cursor_ = 0;
   }
 
@@ -174,7 +211,15 @@ public:
     state_->log.push_back("commit");
   }
   void rollback() override {
-    state_->log.push_back("rollback");
+    driver_call driver(*state_);
+    state_->rollback_started.store(true, std::memory_order_release);
+    auto const hold = state_->rollback_hold;
+    if (hold.count() > 0) {
+      std::this_thread::sleep_for(hold);
+    }
+    if (!driver.watching) {
+      state_->log.push_back("rollback");
+    }
   }
   backend::capabilities caps() const noexcept override {
     return { false, false, true, true, true, true };
@@ -745,6 +790,36 @@ void test_the_fallback_rollback_waits_for_the_session_to_go_quiet() {
   CHECK(fixture.state->log == expected);
 }
 
+// The fallback rollback is the one thing the handle does around the queue: its
+// barrier goes quiet, and only then does the rollback reach the connection. A
+// drive from another thread that lands in that gap would put two operations on
+// one connection -- the one shape the session exists to prevent -- so this case
+// widens the gap from inside the driver and aims another thread's drive at it.
+void test_a_drive_on_another_thread_cannot_cross_the_fallback_rollback() {
+  async_fixture fixture;
+  async::orm session(fixture.pool);
+  same_thread now;
+  session.run_on(now);
+
+  auto opened = session.begin().block();
+  CHECK(opened.active());
+  fixture.state->watch_concurrency.store(true);
+  fixture.state->rollback_hold = std::chrono::milliseconds(200);
+
+  std::optional<async::transaction> leaving = std::move(opened);
+  std::thread destructor_thread([leaving = std::move(leaving)]() mutable {
+    leaving.reset();  // the handle's destructor is this thread's work
+  });
+
+  while (!fixture.state->rollback_started.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  CHECK(session.execute_update("UPDATE crossed").block() == 1);
+  destructor_thread.join();
+
+  CHECK(!fixture.state->overlap_seen.load());
+}
+
 // A callback runs inside the operation it answers, while that operation still
 // holds the session's turn. Closing a transaction handle from there makes
 // ~transaction's fallback wait_idle() re-entrant: the only turn in flight is
@@ -1247,6 +1322,7 @@ void test_async_orm() {
   test_a_commit_waits_its_turn_behind_the_write_it_closes();
   test_an_uncommitted_transaction_rolls_back_when_it_goes_out_of_scope();
   test_the_fallback_rollback_waits_for_the_session_to_go_quiet();
+  test_a_drive_on_another_thread_cannot_cross_the_fallback_rollback();
   test_a_callback_may_close_a_transaction_on_the_same_session();
   test_a_transaction_handle_may_outlive_its_session();
   test_an_undriven_task_may_outlive_its_session();

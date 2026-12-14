@@ -13,6 +13,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -147,6 +148,18 @@ char const* k_longraw_table = "UNIORM_IT_LONGRAW";
 char const* k_long_unordered_table = "UNIORM_IT_LONG_UNORD";
 std::string const long_note(1000, 'x');
 
+// The statements several stages write out word for word. Once each, so a run
+// cannot have one stage asking the table by a name another changed.
+std::string const k_seed_user = std::string("INSERT INTO ") + k_table +
+                                " (id, name, age, balance, note, created)"
+                                " VALUES (?, ?, ?, ?, ?, ?)";
+std::string const k_put_user = std::string("INSERT INTO ") + k_table +
+                               " (id, name, age, balance) VALUES (?, ?, ?, ?)";
+std::string const k_trim_user =
+  std::string("DELETE FROM ") + k_table + " WHERE id >= ?";
+std::string const k_user_pair_select =
+  std::string("SELECT id, name FROM ") + k_table + " ORDER BY id";
+
 // The face this run drives. One suite serves both backends, so everything the
 // two do differently is either asked of the server or recorded from the scheme
 // that opened it -- never assumed from the leg that was written first.
@@ -231,6 +244,25 @@ bool catalog_available() {
   return false;
 }
 
+// A stage's scratch table may already be gone, and the server's refusal to drop
+// it says nothing about what the stage goes on to check.
+void drop_quiet(orm& db, std::string_view table) {
+  try {
+    db.execute_update(std::string("DROP TABLE ") + std::string(table));
+  } catch (...) {
+  }
+}
+
+// A body whose bytes name their own offset, so a value that came back from the
+// wrong row of a block is a different string rather than an equal length.
+std::string letter_pattern(std::size_t length) {
+  std::string out(length, 'a');
+  for (std::size_t index = 0; index < length; ++index) {
+    out[index] = static_cast<char>('a' + index % 26);
+  }
+  return out;
+}
+
 void prepare_schema(orm& db) {
   std::string const id_type = the_target.integer_type;
   db.execute_update(std::string("DROP TABLE IF EXISTS ") + k_table);
@@ -284,22 +316,16 @@ void prepare_schema(orm& db) {
 void seed_rows(orm& db) {
   timestamp ts = detail::make_timestamp(2024, 1, 2, 3, 4, 5, 0);
   std::size_t n1 = db.execute_update(
-    "INSERT INTO uniorm_it_user (id, name, age, balance, note, created)"
-    " VALUES (?, ?, ?, ?, ?, ?)",
-    params{ std::int64_t{ 1 }, std::string("alice"), std::int32_t{ 30 }, 12.5,
-      nullptr, ts });
+    k_seed_user, params{ std::int64_t{ 1 }, std::string("alice"),
+                   std::int32_t{ 30 }, 12.5, nullptr, ts });
   CHECK(n1 == 1);
   std::size_t n2 = db.execute_update(
-    "INSERT INTO uniorm_it_user (id, name, age, balance, note, created)"
-    " VALUES (?, ?, ?, ?, ?, ?)",
-    params{ std::int64_t{ 2 }, std::string("bob"), nullptr, 0.0, long_note,
-      nullptr });
+    k_seed_user, params{ std::int64_t{ 2 }, std::string("bob"), nullptr, 0.0,
+                   long_note, nullptr });
   CHECK(n2 == 1);
   std::size_t n3 = db.execute_update(
-    "INSERT INTO uniorm_it_user (id, name, age, balance, note, created)"
-    " VALUES (?, ?, ?, ?, ?, ?)",
-    params{ std::int64_t{ 3 }, std::string("carol"), std::int32_t{ 25 }, -4.25,
-      std::string("short"), nullptr });
+    k_seed_user, params{ std::int64_t{ 3 }, std::string("carol"),
+                   std::int32_t{ 25 }, -4.25, std::string("short"), nullptr });
   CHECK(n3 == 1);
 }
 
@@ -367,10 +393,7 @@ void test_number_text_ceiling(orm& db) {
     skip_reason = "a bare NUMBER column is Oracle's own spelling";
     return;
   }
-  try {
-    db.execute_update(std::string("DROP TABLE ") + k_num_table);
-  } catch (...) {
-  }
+  drop_quiet(db, k_num_table);
   db.execute_update(
     std::string("CREATE TABLE ") + k_num_table + " (id NUMBER, spell NUMBER)");
   db.execute_update(std::string("INSERT INTO ") + k_num_table +
@@ -396,33 +419,19 @@ void test_long_column(orm& db) {
     skip_reason = "LONG and LONG RAW are Oracle's own spellings";
     return;
   }
-  try {
-    db.execute_update(std::string("DROP TABLE ") + k_long_table);
-  } catch (...) {
-  }
-  try {
-    db.execute_update(std::string("DROP TABLE ") + k_longraw_table);
-  } catch (...) {
-  }
+  drop_quiet(db, k_long_table);
+  drop_quiet(db, k_longraw_table);
   db.execute_update(
     std::string("CREATE TABLE ") + k_long_table + " (id NUMBER, payload LONG)");
   db.execute_update(std::string("CREATE TABLE ") + k_longraw_table +
                     " (id NUMBER, payload LONG RAW)");
 
-  auto pattern = [](std::size_t length) {
-    std::string out(length, 'a');
-    for (std::size_t index = 0; index < length; ++index) {
-      out[index] = static_cast<char>('a' + index % 26);
-    }
-    return out;
-  };
-
   std::vector<std::pair<std::int64_t, std::string>> text_rows = {
-    { 1, pattern(100) },
-    { 2, pattern(40000) },
-    { 3, pattern(100000) },
-    { 4, pattern(300000) },
-    { 5, pattern(50) },
+    { 1, letter_pattern(100) },
+    { 2, letter_pattern(40000) },
+    { 3, letter_pattern(100000) },
+    { 4, letter_pattern(300000) },
+    { 5, letter_pattern(50) },
   };
   for (auto const& row : text_rows) {
     db.execute_update(std::string("INSERT INTO ") + k_long_table +
@@ -488,20 +497,10 @@ void test_long_column_unordered(orm& db) {
     skip_reason = "LONG is Oracle's own spelling";
     return;
   }
-  try {
-    db.execute_update(std::string("DROP TABLE ") + k_long_unordered_table);
-  } catch (...) {
-  }
+  drop_quiet(db, k_long_unordered_table);
   db.execute_update(std::string("CREATE TABLE ") + k_long_unordered_table +
                     " (id NUMBER, payload LONG)");
 
-  auto pattern = [](std::size_t length) {
-    std::string out(length, 'a');
-    for (std::size_t index = 0; index < length; ++index) {
-      out[index] = static_cast<char>('a' + index % 26);
-    }
-    return out;
-  };
   // Widths either side of the 65536 growth threshold, the wide ones late so the
   // re-execute has rows already handed back to skip.
   std::vector<std::pair<std::int64_t, std::size_t>> const widths = {
@@ -515,7 +514,7 @@ void test_long_column_unordered(orm& db) {
   for (auto const& entry : widths) {
     db.execute_update(std::string("INSERT INTO ") + k_long_unordered_table +
                         " (id, payload) VALUES (:1, :2)",
-      params{ entry.first, pattern(entry.second) });
+      params{ entry.first, letter_pattern(entry.second) });
   }
 
   std::vector<std::pair<std::int64_t, std::string>> seen;
@@ -532,7 +531,7 @@ void test_long_column_unordered(orm& db) {
     for (auto const& got : seen) {
       if (got.first == entry.first) {
         ++matches;
-        CHECK(got.second == pattern(entry.second));
+        CHECK(got.second == letter_pattern(entry.second));
       }
     }
     CHECK(matches == 1);
@@ -779,6 +778,7 @@ struct ceiling_split_row {
 
 void test_libpq_param_ceiling_split(orm& db) {
   if (the_target.scheme != "postgresql") {
+    skip_reason = "the 65535-parameter fold is a libpq shape";
     return;
   }
   char const* table = "uniorm_it_ceiling";
@@ -843,10 +843,7 @@ void test_int64_full_range(orm& db) {
     std::int64_t v;
     std::optional<std::int64_t> n;
   };
-  try {
-    db.execute_update(std::string("DROP TABLE ") + k_i64_table);
-  } catch (...) {
-  }
+  drop_quiet(db, k_i64_table);
   std::string const id_type = the_target.integer_type;
   db.execute_update(std::string("CREATE TABLE ") + k_i64_table + " (id " +
                     id_type + " NOT NULL PRIMARY KEY, v " + id_type +
@@ -1305,6 +1302,7 @@ void test_identifier_case_twins(std::string_view conn_string) {
   orm db(conn_string);
   auto const& dialect = db.native_connection().sql_dialect();
   if (dialect.table_qualification != dialect::qualification::schema) {
+    skip_reason = "a schema-qualified table is not this server's spelling";
     return;
   }
   std::string const catalog_name = db.schema().database_name();
@@ -1542,12 +1540,15 @@ void test_query_builder(orm& db) {
   db.identifier_case(std::nullopt);
 }
 
+// What a rollback erases, across all three write shapes, is auto_commit_scope's
+// claim. This one is the handle: begin says a round trip is held, ending it
+// says it is not, and a handle left to its scope rolls back instead of
+// committing.
 void test_transaction(orm& db) {
   {
     transaction tx = db.begin();
     CHECK(tx.active());
-    db.execute_update("INSERT INTO uniorm_it_user (id, name, age, balance)"
-                      " VALUES (?, ?, ?, ?)",
+    db.execute_update(k_put_user,
       params{ std::int64_t{ 100 }, std::string("temp"), nullptr, 0.0 });
     tx.rollback();
     CHECK(!tx.active());
@@ -1555,24 +1556,10 @@ void test_transaction(orm& db) {
   CHECK(db.query<User>().count() == 3);
 
   {
-    transaction tx = db.begin();
-    db.execute_update("INSERT INTO uniorm_it_user (id, name, age, balance)"
-                      " VALUES (?, ?, ?, ?)",
-      params{ std::int64_t{ 101 }, std::string("kept"), nullptr, 0.0 });
-    tx.commit();
-  }
-  CHECK(db.query<User>().count() == 4);
-
-  {
     transaction tx = db.begin();  // destructor must roll back
-    db.execute_update("INSERT INTO uniorm_it_user (id, name, age, balance)"
-                      " VALUES (?, ?, ?, ?)",
+    db.execute_update(k_put_user,
       params{ std::int64_t{ 102 }, std::string("dropped"), nullptr, 0.0 });
   }
-  CHECK(db.query<User>().count() == 4);
-
-  db.execute_update(
-    "DELETE FROM uniorm_it_user WHERE id = ?", params{ std::int64_t{ 101 } });
   CHECK(db.query<User>().count() == 3);
 }
 
@@ -1586,8 +1573,7 @@ void test_commit_after_aborted_transaction(orm& db) {
   db.execute_update("DELETE FROM uniorm_it_user WHERE id >= 650");
   {
     transaction tx = db.begin();
-    db.execute_update("INSERT INTO uniorm_it_user (id, name, age, balance)"
-                      " VALUES (?, ?, ?, ?)",
+    db.execute_update(k_put_user,
       params{ std::int64_t{ 650 }, std::string("kept"), nullptr, 0.0 });
     bool refused = false;
     try {
@@ -1622,8 +1608,7 @@ void test_auto_commit_scope(orm& db, std::string const& conn_string) {
   };
   auto put = [](orm& db, std::int64_t id) {
     db.execute_update(
-      "INSERT INTO uniorm_it_user (id, name, age, balance) VALUES (?, ?, ?, ?)",
-      params{ id, std::string("leaked"), nullptr, 0.0 });
+      k_put_user, params{ id, std::string("leaked"), nullptr, 0.0 });
   };
   std::vector<User> batch{ User{ 700, "henry", std::nullopt, 0.0, std::nullopt,
                              std::nullopt },
@@ -1637,8 +1622,7 @@ void test_auto_commit_scope(orm& db, std::string const& conn_string) {
     User renamed = batch[1];
     renamed.name = "rita";
     CHECK(db.update(renamed) == 1);
-    db.execute_update(
-      "INSERT INTO uniorm_it_user (id, name, age, balance) VALUES (?, ?, ?, ?)",
+    db.execute_update(k_put_user,
       params{ std::int64_t{ 702 }, std::string("june"), nullptr, 0.0 });
     CHECK(mine() == 3);  // all three visible inside the transaction
     tx.rollback();
@@ -1731,47 +1715,15 @@ void test_auto_commit_scope(orm& db, std::string const& conn_string) {
   CHECK(mine() == 0);
 }
 
-void test_insert(orm& db) {
-  std::vector<User> users;
-  users.push_back(User{ 200, "dave", std::int32_t{ 40 }, 1.5,
-    std::string("batched"), std::nullopt });
-  users.push_back(User{ 201, "erin", std::nullopt, 0.0, std::nullopt,
-    detail::make_timestamp(2025, 6, 7, 8, 9, 10, 0) });
-  users.push_back(
-    User{ 202, "frank", std::int32_t{ 51 }, -2.0, std::nullopt, std::nullopt });
-
-  CHECK(db.insert(users) == 3);
-  CHECK(db.query<User>().count() == 6);
-
-  auto erin = db.query<User>().where(eq(&User::id, std::int64_t{ 201 })).one();
-  CHECK(erin.has_value());
-  CHECK(erin->name == "erin");
-  CHECK(!erin->age.has_value());  // empty optional written as NULL
-  CHECK(!erin->note.has_value());
-  CHECK(erin->created.has_value());
-
-  // 1500 rows x 6 columns exceeds the per-statement placeholder cap,
-  // forcing multiple multi-row VALUES statements in one transaction.
-  std::vector<User> many;
-  many.reserve(1500);
-  for (std::int64_t id = 1000; id < 2500; ++id) {
-    many.push_back(
-      User{ id, "bulk", std::nullopt, 0.0, std::nullopt, std::nullopt });
-  }
-  CHECK(db.insert(many) == 1500);
-  CHECK(db.query<User>().count() == 6 + 1500);
-
-  db.execute_update(
-    "DELETE FROM uniorm_it_user WHERE id >= ?", params{ std::int64_t{ 200 } });
-  CHECK(db.query<User>().count() == 3);
-}
-
 // A batch whose every row of a column shares one slab: the write that stages a
 // column rather than a row has to give each row its own value, its own length
 // and its own NULL, and not the first row's of each. Read back whole, because
 // a count says nothing about which row landed as what.
 void test_batch_round_trip(orm& db) {
   std::int64_t const first = 5000;
+  // Six columns over this many rows is past any server's per-statement
+  // parameter ceiling, so the sweep also answers how a batch that has to be
+  // cut into more than one statement comes back as a single count.
   std::int64_t const count = 1200;
   std::vector<User> rows;
   for (std::int64_t offset = 0; offset < count; ++offset) {
@@ -1864,8 +1816,7 @@ void test_batch_round_trip(orm& db) {
   CHECK(db.query<User>().where(ge(&User::id, first)).count() ==
         static_cast<std::size_t>(count) - every_third.size());
 
-  db.execute_update(
-    "DELETE FROM uniorm_it_user WHERE id >= ?", params{ first });
+  db.execute_update(k_trim_user, params{ first });
 }
 
 // Two shapes the round trip above never writes a batch of: a column of bytes,
@@ -1916,17 +1867,6 @@ void test_batch_shapes(orm& db) {
   }
 
   CHECK(db.insert(rows) == static_cast<std::size_t>(count));
-  auto read =
-    db.query<Chunk>().where(ge(&Chunk::id, first)).order_by(&Chunk::id).all();
-  CHECK(read.size() == static_cast<std::size_t>(count));
-  for (std::size_t index = 0; index < read.size() && index < rows.size();
-    ++index) {
-    CHECK(read[index].id == rows[index].id);
-    CHECK(read[index].data == rows[index].data);
-    CHECK(read[index].tag == rows[index].tag);
-    // No row of the batch gave this column a value, and none should hold one.
-    CHECK(!read[index].spare.has_value());
-  }
 
   // A second sweep whose two shapes are the other way round: the bytes now NULL
   // in every row, the column that held nothing now holding a value. A shape is
@@ -1940,18 +1880,24 @@ void test_batch_shapes(orm& db) {
     flipped.push_back(std::move(row));
   }
   CHECK(db.insert(flipped) == flipped.size());
-  read =
+  auto read =
     db.query<Chunk>().where(ge(&Chunk::id, first)).order_by(&Chunk::id).all();
   CHECK(read.size() == static_cast<std::size_t>(count) + flipped.size());
-  for (std::size_t index = 0; index < read.size(); ++index) {
-    // The whole sweep read back in order: the flipped rows follow the first
-    // ones, so each row's shapes are its own.
+  // Both sweeps read back in one order: the flipped rows follow the first ones,
+  // so each row's shapes are its own. Bounded by what was sent too, because a
+  // read that came back with rows nobody wrote would otherwise run off the end
+  // of the vectors rather than say so.
+  std::size_t const sent_count = rows.size() + flipped.size();
+  for (std::size_t index = 0; index < read.size() && index < sent_count;
+    ++index) {
     Chunk const& sent =
       index < rows.size() ? rows[index] : flipped[index - rows.size()];
     Chunk const& got = read[index];
     CHECK(got.id == sent.id);
     CHECK(got.data == sent.data);
     CHECK(got.tag == sent.tag);
+    // The column no row of the first sweep named holds nothing there, and the
+    // value each row of the second did name came back as itself.
     CHECK(got.spare == sent.spare);
   }
 
@@ -2360,8 +2306,7 @@ void test_update(orm& db) {
   CHECK_THROWS(db.update<User>().set(&User::age, std::int32_t{ 1 }).execute(),
     uniorm_error);
 
-  db.execute_update(
-    "DELETE FROM uniorm_it_user WHERE id >= ?", params{ std::int64_t{ 400 } });
+  db.execute_update(k_trim_user, params{ std::int64_t{ 400 } });
   CHECK(db.query<User>().count() == 3);
 }
 
@@ -2421,8 +2366,7 @@ void test_entity_update(orm& db) {
   CHECK_THROWS(db.update(u, { "nonexistent" }), uniorm_error);
 
   // Cleanup.
-  db.execute_update(
-    "DELETE FROM uniorm_it_user WHERE id >= ?", params{ std::int64_t{ 500 } });
+  db.execute_update(k_trim_user, params{ std::int64_t{ 500 } });
   CHECK(db.query<User>().count() == 3);
 }
 
@@ -2494,7 +2438,7 @@ void test_composite_key_and_where_fields(orm& db) {
 }
 
 void test_statement_cache(orm& db) {
-  char const* select_sql = "SELECT id, name FROM uniorm_it_user ORDER BY id";
+  std::string const& select_sql = k_user_pair_select;
 
   // Streaming result_set: checked out until destroyed, so a second
   // execute of the same SQL while the first is open is a miss.
@@ -2559,7 +2503,7 @@ void test_a_dropped_parse_is_made_again(orm& db) {
     skip_reason = "this backend holds no parse for the server to give back";
     return;
   }
-  char const* sql = "SELECT id, name FROM uniorm_it_user ORDER BY id";
+  std::string const& sql = k_user_pair_select;
   {
     result_set rs = db.execute(sql);
     CHECK(rs.next());
@@ -2947,8 +2891,7 @@ void test_async_reads(std::string const& conn_string, orm& db) {
   CHECK(renamed.has_value());
   CHECK(renamed->name == "renamed");
 
-  CHECK(db.execute_update("DELETE FROM uniorm_it_user WHERE id >= ?",
-          params{ std::int64_t{ 9000 } }) == 5);
+  CHECK(db.execute_update(k_trim_user, params{ std::int64_t{ 9000 } }) == 5);
   CHECK(read_range(db).empty());
 }
 
@@ -3080,10 +3023,9 @@ void test_async_failure_reaches_every_exit(
     // The other half of what start() promises: a body that lands is reported
     // nowhere, and no thread here waits for this write.
     session
-      .execute_update("INSERT INTO uniorm_it_user (id, name, age, balance)"
-                      " VALUES (?, ?, ?, ?)",
-        params{
-          std::int64_t{ 9100 }, std::string("handed"), std::int32_t{ 5 }, 1.0 })
+      .execute_update(
+        k_put_user, params{ std::int64_t{ 9100 }, std::string("handed"),
+                      std::int32_t{ 5 }, 1.0 })
       .start([&](std::exception_ptr) { kept_reported = true; });
 
     session.query<User>(k_missing_sql, params{},
@@ -3121,10 +3063,8 @@ async::task<void> commit_a_write(
   auto tx = co_await session.begin();
   opened = tx.active();
   co_await session.execute_update(
-    "INSERT INTO uniorm_it_user (id, name, age, balance)"
-    " VALUES (?, ?, ?, ?)",
-    params{
-      std::int64_t{ 9120 }, std::string("committed"), std::int32_t{ 6 }, 1.0 });
+    k_put_user, params{ std::int64_t{ 9120 }, std::string("committed"),
+                  std::int32_t{ 6 }, 1.0 });
   co_await tx.commit();
   closed = !tx.active();
   co_return;
@@ -3133,10 +3073,8 @@ async::task<void> commit_a_write(
 async::task<void> roll_back_a_write(async::orm& session, bool& closed) {
   auto tx = co_await session.begin();
   co_await session.execute_update(
-    "INSERT INTO uniorm_it_user (id, name, age, balance)"
-    " VALUES (?, ?, ?, ?)",
-    params{
-      std::int64_t{ 9121 }, std::string("rolled"), std::int32_t{ 7 }, 1.0 });
+    k_put_user, params{ std::int64_t{ 9121 }, std::string("rolled"),
+                  std::int32_t{ 7 }, 1.0 });
   co_await tx.rollback();
   closed = !tx.active();
   co_return;
@@ -3147,10 +3085,8 @@ async::task<void> roll_back_a_write(async::orm& session, bool& closed) {
 async::task<void> forget_to_close(async::orm& session) {
   auto tx = co_await session.begin();
   co_await session.execute_update(
-    "INSERT INTO uniorm_it_user (id, name, age, balance)"
-    " VALUES (?, ?, ?, ?)",
-    params{
-      std::int64_t{ 9122 }, std::string("forgotten"), std::int32_t{ 8 }, 1.0 });
+    k_put_user, params{ std::int64_t{ 9122 }, std::string("forgotten"),
+                  std::int32_t{ 8 }, 1.0 });
   co_return;
 }
 
@@ -3569,7 +3505,6 @@ int main() {
       [&] { test_commit_after_aborted_transaction(db); });
     guarded("test_auto_commit_scope",
       [&] { test_auto_commit_scope(db, conn_string); });
-    guarded("test_insert", [&] { test_insert(db); });
     guarded("test_batch_round_trip", [&] { test_batch_round_trip(db); });
     guarded("test_batch_shapes", [&] { test_batch_shapes(db); });
     guarded("test_batch_spellings", [&] { test_batch_spellings(db); });

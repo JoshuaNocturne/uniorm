@@ -73,6 +73,18 @@ void operation_queue::wait_idle() {
   idle_.wait(lock, [this] { return waiting_.empty() && !in_flight_; });
 }
 
+void operation_queue::run_while_quiet(starter const& run) {
+  if (running_slot() == this) {
+    run();
+    return;
+  }
+  std::unique_lock lock(mutex_);
+  idle_.wait(lock, [this] { return waiting_.empty() && !in_flight_; });
+  // The lock stays in hand: push() has to take it before an operation can
+  // start, so the connection belongs to `run` alone until it returns.
+  run();
+}
+
 void operation_queue::drain(std::unique_lock<std::mutex>& lock) {
   draining_ = true;
   while (!waiting_.empty()) {
@@ -282,8 +294,10 @@ transaction::~transaction() {
     return;
   }
   try {
-    session_->queue_.wait_idle();
-    inner_->rollback();
+    // Quiet and kept quiet across the rollback: a push from another thread
+    // that landed after a plain barrier would start an operation on the same
+    // connection the rollback is holding.
+    session_->queue_.run_while_quiet([this] { inner_->rollback(); });
   } catch (...) {
     // destruction must not throw: the lease going back to the pool is the net
     // under whatever this one could not close.

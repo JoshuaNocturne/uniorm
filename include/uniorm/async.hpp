@@ -115,6 +115,14 @@ public:
 
   void wait_idle();
 
+  // Runs `run` with the queue quiet and kept quiet. From inside this queue's
+  // own operation the turn in flight is the caller's, and nothing can start
+  // until it ends, so `run` executes on the spot. Otherwise this waits until
+  // nothing is in flight and no request is waiting, and holds the queue's lock
+  // across the call: a push from another thread has to take that lock before
+  // an operation can start, so it waits instead of landing underneath.
+  void run_while_quiet(starter const& run);
+
   // Marks the queue whose operation this thread is running. A wait_idle() from
   // inside that operation -- a callback that closes a transaction handle --
   // then knows the only turn in flight is its own, and returns instead of
@@ -864,8 +872,9 @@ private:
 // operations on the session, so each one waits its turn behind the writes it
 // closes. Reaching the end of a scope without either is legal and is not
 // forgotten: the destructor rolls back. That round trip is the one thing this
-// handle does on the thread that destroys it, after waiting for the session to
-// go quiet -- two operations on one connection is not a shape this API makes.
+// handle does on the thread that destroys it, and it keeps the session quiet
+// while it runs -- a request pushed from another thread waits rather than
+// starting on the connection the rollback holds.
 // Outliving the session is legal: ~orm() rolls back whatever is still open
 // while its own connection is alive, so the handle left over has nothing to
 // reach. commit() and rollback() on it throw instead of dereferencing a
